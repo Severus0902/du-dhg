@@ -1,0 +1,4 @@
+# Core engine runs on Python 3.9+ stdlib with zero mandatory dependencies.
+# Optional acceleration/server dependencies when running on GPU nodes:
+# numpy>=1.24
+# requests>=2.31

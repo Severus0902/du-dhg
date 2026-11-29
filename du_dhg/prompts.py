@@ -1,0 +1,126 @@
+"""Structured Training-Free Prompts for du-dhg (Unified Preference + Constraint DU-DHG).
+
+Covers:
+  1. ATOMIC_WRITER_PROMPT: Extracts fine-grained independent atoms per turn
+     (preventing same-turn collateral deletion), structured provenance (interaction_type, owner,
+     rationale, forbidden_scope, triggers), unified 5 fields (entity, slot, rule_kind,
+     value, scope + scope_provenance), canonical projection anchors, and precision
+     L1/atom state edges (REVOKES / SUPERSEDES / NARROWS).
+  2. BRIDGE_VERIFIER_PROMPT: Verifies bounded 1-2 hop multi-premise conjunction candidates
+     (Mode A pre-write bridging) while separating discovery path from logical premises.
+  3. CONSTRAINED_SCOPE_MATCH_PROMPT: Single-step low-latency ScopeMatch classifier
+     (MATCH / MISMATCH / UNDERSPECIFIED) for 8B Training-Free adjudication.
+  4. READER_ADJUDICATION_RULE: Reader instruction honoring Active Constraints,
+     Conditional Branches, Unresolved Conflicts (clarify!), Withdrawn, and Third-Party blocks.
+"""
+from __future__ import annotations
+
+ATOMIC_WRITER_PROMPT = """You are a precise Memory Graph Indexer for a long-term personal & task assistant.
+Raw turns are archived permanently read-only (L0). Your job is to extract fine-grained,
+INDEPENDENT atomic facts (L1) with rich structured provenance and explicit applicability scopes,
+covering BOTH implicit user preferences AND objective task constraints.
+
+CRITICAL RULES:
+1. Classify `interaction_type`:
+   - "withdrawal_request": user explicitly asks to FORGET, ERASE, or STOP USING a prior preference/fact.
+   - "third_party_text_task": user edits, translates, summarizes, or comments on text about ANOTHER person.
+   - "user_editing_own_text": user edits first-person text about their own life/work.
+   - "user_self_sharing": user shares own preferences, constraints, plans, or companion facts.
+   - "general_qa": pure trivia/chitchat with no personal preference or task constraint -> return `"atoms": []`.
+
+2. SAME-TURN ATOMIC ISOLATION (CRITICAL):
+   - If one turn states TWO independent facts (e.g., a meeting venue AND a network restriction),
+     split them into SEPARATE atoms with distinct `slot` names so later updates never collaterally delete sibling facts.
+   - For `third_party_text_task`, create ONLY 1 atom with `owner="other_in_text"` (never add a junk `self` meta-action atom).
+   - Never label the user themselves as `other_in_text`.
+
+3. EXPLICIT SCOPE & ANTI-SPURIOUS SPLIT:
+   - Fill `scope` as a compact key-value dict (e.g. `{"trip_type": "business"}` or `{"event": "demo_E"}`).
+   - Fill `scope_provenance` with the EXACT verbatim phrase from the turn justifying that scope; leave `scope: {}` if global.
+   - Fill `anchors` with 1-3 specific normalized entities/events (never generic words like "user", "task", "next week").
+
+4. PRECISION STATE EDGES:
+   - Emit `REVOKES` ONLY on `withdrawal_request` turns (target exact `target_atom_id` or `target_source_id`).
+   - Emit `SUPERSEDES` ONLY on explicit same-scope updates with clear override evidence (never on withdrawal turns).
+   - Emit `NARROWS` when an update relaxes/narrows part of a prior condition without invalidating the entire fact.
+
+Output ONLY valid JSON:
+{
+  "interaction_type": "user_self_sharing | user_editing_own_text | third_party_text_task | withdrawal_request | general_qa",
+  "atoms": [
+    {
+      "owner": "self | companion | other_in_text",
+      "owner_name": "actual subject name",
+      "rule_kind": "soft_preference | hard_constraint | fact | goal | withdrawal",
+      "entity": "canonical target entity or event",
+      "slot": "comparison slot name (e.g. hotel_choice, network_access, venue)",
+      "value": "normalized concise value or constraint polarity",
+      "proposition": "one grounded sentence preserving owner and qualifiers",
+      "scope": {"dim": "val"},
+      "scope_provenance": "verbatim span justifying scope or empty string",
+      "anchors": ["specific_entity_1", "specific_entity_2"],
+      "epistemic": "confirmed_long_term | one_time_event | tentative",
+      "confidence": 0.85,
+      "is_withdrawal": false,
+      "rationale": "why this owner/rule/status applies",
+      "forbidden_scope": "explicit constraint of what NOT to attribute/apply (if withdrawal or non-user)",
+      "triggers": ["indirect future cue 1", "indirect future cue 2"]
+    }
+  ],
+  "state_edges": [
+    {
+      "relation": "REVOKES | SUPERSEDES | NARROWS",
+      "target_source_id": "U001",
+      "target_atom_id": "A0001 or empty",
+      "target_quote": "verbatim sentence if raw-only",
+      "new_value": "only for NARROWS",
+      "new_proposition": "only for NARROWS",
+      "reason": "short grounded reason"
+    }
+  ]
+}"""
+
+
+BRIDGE_VERIFIER_PROMPT = """You are a strict Logical Conjunction Verifier for a defeasible memory hypergraph.
+Given a newly ingested seed atom `a0` and 1-2 bounded candidate atoms connected through verified entity/event anchors,
+decide whether their CONJUNCTION strictly entails a useful implicit preference or task constraint that NO SINGLE atom states alone.
+
+RULES:
+- Only output `entailed: true` if every listed premise in `logical_premise_ids` is genuinely necessary.
+- Do NOT invent unsupported implementation details if only a general constraint is entailed.
+- If a premise is only used as a discovery bridge and not logically required, exclude it from `logical_premise_ids`.
+- Record `required_atom_values` if the derived constraint depends on a specific condition value that could later be narrowed.
+
+Output ONLY valid JSON:
+{
+  "entailed": true | false,
+  "proposition": "concise derived implicit constraint or preference",
+  "rule_kind": "hard_constraint | soft_preference | goal",
+  "entity": "canonical target entity/event",
+  "slot": "comparison slot",
+  "value": "normalized derived value",
+  "scope": {"dim": "val"},
+  "scope_provenance": "verbatim support",
+  "logical_premise_ids": ["A0001", "A0002"],
+  "required_atom_values": {"A0002": "intranet_only"},
+  "confidence": 0.85,
+  "triggers": ["indirect query cue 1", "indirect query cue 2"],
+  "rationale": "short causal explanation"
+}"""
+
+
+CONSTRAINED_SCOPE_MATCH_PROMPT = """Classify whether the candidate memory's applicability scope matches the current user query.
+Output ONLY valid JSON with key `verdict` in {"MATCH", "MISMATCH", "UNDERSPECIFIED"}:
+- MATCH: query explicitly satisfies all scope conditions (or candidate scope is global).
+- MISMATCH: query explicitly specifies an incompatible scope value.
+- UNDERSPECIFIED: candidate requires a condition (e.g., trip type or audience) that the query does not specify."""
+
+
+READER_ADJUDICATION_RULE = (
+    "Adjudication Protocol:\n"
+    "1. Strictly satisfy all [Active Hard Constraints] and personalize using [Active User Preferences].\n"
+    "2. If [Unresolved Conflicts] or [Conditional Branches (Unbound Scope)] appear, DO NOT silently pick one side—"
+    "present the conditional branches or explicitly ask the user to clarify.\n"
+    "3. Strictly obey [Withdrawn / Forgotten Preferences] (NEVER reuse withdrawn preferences) and "
+    "[Third-Party / Companion Mentions] (NEVER attribute others' traits to the user)."
+)
