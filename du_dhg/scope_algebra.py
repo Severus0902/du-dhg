@@ -40,6 +40,8 @@ EXCLUSIVE_SCOPE_DIMS = {
     "region",
     "diet_mode",
     "meal_context",
+    "event",
+    "occasion",
 }
 
 ScopeMatcherFn = Callable[[ConditionalNode, dict[str, str], str], str]
@@ -207,7 +209,10 @@ def rule_based_scope_match(node: ConditionalNode, query_scope: dict[str, str], q
         # Soft check: did the literal query text explicitly name this scope value?
         if any(len(v) >= 2 and v in q_lower for v in n_vals):
             continue
-        has_underspecified = True
+        # Only exclusive / scenario-gating dimensions trigger UNDERSPECIFIED when unbound;
+        # loose topical labels (e.g., domain/context/category) do not suppress active facts.
+        if dim in EXCLUSIVE_SCOPE_DIMS:
+            has_underspecified = True
 
     return "UNDERSPECIFIED" if has_underspecified else "MATCH"
 

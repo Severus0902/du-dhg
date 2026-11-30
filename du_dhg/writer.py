@@ -202,7 +202,9 @@ class DUDHGWriter:
         created_atoms: list[AtomicFact] = []
         for a_dict in raw_atoms:
             owner = str(a_dict.get("owner", "self")).strip().lower()
-            if owner not in OWNER_TYPES:
+            if owner in ("user", "me", "speaker", "primary_user"):
+                owner = "self"
+            elif owner not in OWNER_TYPES:
                 owner = "self"
             owner_name = str(a_dict.get("owner_name", speaker_name or "user"))[:60]
             if owner == "other_in_text" and is_same_as_speaker(owner_name, speaker_name, speaker_aliases):
@@ -211,8 +213,18 @@ class DUDHGWriter:
                     itype = "user_editing_own_text"
                     bank.unit_meta[sid]["interaction_type"] = itype
 
-            rule_kind = str(a_dict.get("rule_kind", "fact")).strip().lower()
-            if rule_kind not in RULE_KINDS:
+            raw_rk = str(a_dict.get("rule_kind", "fact")).strip().lower()
+            if raw_rk in RULE_KINDS:
+                rule_kind = raw_rk
+            elif any(tok in raw_rk for tok in ("withdraw", "forget", "revoke")):
+                rule_kind = "withdrawal"
+            elif any(tok in raw_rk for tok in ("constraint", "reject", "hard", "health", "medical", "limit", "forbid", "boundary", "conflict", "crisis")):
+                rule_kind = "hard_constraint"
+            elif any(tok in raw_rk for tok in ("pref", "habit", "soft", "attitude", "style", "trait", "shift")):
+                rule_kind = "soft_preference"
+            elif any(tok in raw_rk for tok in ("goal", "need", "plan", "objective", "pressure", "task")):
+                rule_kind = "goal"
+            else:
                 rule_kind = "fact"
             is_w = bool(a_dict.get("is_withdrawal", False)) or (itype == "withdrawal_request") or (rule_kind == "withdrawal")
             if is_w:
@@ -230,7 +242,13 @@ class DUDHGWriter:
                 elif owner in ("other_in_text", "companion"):
                     fscope = f"Belongs to {owner_name}, NOT the user ({prop[:130]})"
 
-            scope = a_dict.get("scope") if isinstance(a_dict.get("scope"), dict) else {}
+            raw_scope = a_dict.get("scope")
+            if isinstance(raw_scope, dict):
+                scope = {str(k): str(v) for k, v in raw_scope.items() if str(k).strip() and str(v).strip()}
+            elif isinstance(raw_scope, str) and raw_scope.strip().lower() not in ("", "global", "all", "any", "general", "none"):
+                scope = {"context": raw_scope.strip()[:80]}
+            else:
+                scope = {}
             anchors = [str(x).strip() for x in (a_dict.get("anchors") or []) if is_valid_anchor(str(x))]
             triggers = [str(t).strip()[:120] for t in (a_dict.get("triggers") or []) if str(t).strip()][:3]
 
@@ -245,7 +263,7 @@ class DUDHGWriter:
                 entity=str(a_dict.get("entity", "")).strip()[:80],
                 slot=str(a_dict.get("slot", "")).strip()[:80],
                 value=str(a_dict.get("value", "")).strip()[:120],
-                scope={str(k): str(v) for k, v in scope.items() if str(k).strip() and str(v).strip()},
+                scope=scope,
                 scope_provenance=str(a_dict.get("scope_provenance", "")).strip()[:200],
                 anchors=anchors,
                 epistemic=epistemic,

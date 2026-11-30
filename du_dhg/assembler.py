@@ -171,29 +171,55 @@ class DecisionBriefingAssembler:
                 + "\n".join(brief_non_user[: self.cfg.briefing_max_non_user])
             )
 
-        history_str = (
-            "=== Retrieved Evidence History ===\n" + "\n\n---\n\n".join(b["text"] for b in selected_blocks)
-            if selected_blocks
-            else "=== Retrieved Evidence History ===\n(No active historical evidence retrieved.)"
-        )
         briefing_str = (
             "=== Query-Matched Decision Briefing ===\n" + "\n\n".join(brief_sections)
             if brief_sections
             else ""
         )
 
-        parts = [history_str]
+        # CRITICAL BUDGET PROTECTION: reserve full space for end-of-context Decision Briefing
+        # and Reader Rule FIRST, then pack verbatim history blocks cleanly into the remaining budget
+        # so the briefing right above the user's question is NEVER clipped!
+        tail_parts: list[str] = []
         if include_briefing and briefing_str:
-            parts.append(briefing_str)
+            tail_parts.append(briefing_str)
         if include_reader_rule:
-            parts.append(READER_ADJUDICATION_RULE)
+            tail_parts.append(READER_ADJUDICATION_RULE)
+        tail_str = "\n\n".join(tail_parts)
 
-        full_context = "\n\n".join(parts)[: self.cfg.max_context_chars]
+        history_header = "=== Retrieved Evidence History ===\n"
+        history_budget = max(0, self.cfg.max_context_chars - len(tail_str) - len(history_header) - 4)
+        packed_blocks: list[str] = []
+        packed_sids: list[str] = []
+        used_hist = 0
+        for b in selected_blocks:
+            b_txt = b["text"]
+            sep = 7 if packed_blocks else 0  # len("\n\n---\n\n")
+            if used_hist + sep + len(b_txt) <= history_budget:
+                packed_blocks.append(b_txt)
+                packed_sids.append(b["source_id"])
+                used_hist += sep + len(b_txt)
+            else:
+                remain = history_budget - used_hist - sep
+                if remain >= 260:
+                    packed_blocks.append(b_txt[: remain - 3].rstrip() + "...")
+                    packed_sids.append(b["source_id"])
+                    used_hist += sep + len(packed_blocks[-1])
+                break
+
+        history_str = (
+            history_header + "\n\n---\n\n".join(packed_blocks)
+            if packed_blocks
+            else history_header + "(No active historical evidence retrieved.)"
+        )
+
+        parts = [history_str] + tail_parts
+        full_context = "\n\n".join(parts)
         return {
             "arm": retrieval.arm,
             "context": full_context,
             "briefing": briefing_str,
-            "selected_source_ids": [b["source_id"] for b in selected_blocks],
+            "selected_source_ids": packed_sids or [b["source_id"] for b in selected_blocks],
             "needs_clarification": adj.needs_clarification,
             "active_hard_ids": [n.node_id for n in adj.active_hard],
             "active_soft_ids": [n.node_id for n in adj.active_soft],
