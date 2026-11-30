@@ -91,7 +91,7 @@ class VLLMClient:
             return p
 
     def get_model_max_len(self, *, port: int | None = None, timeout: int = 15) -> int | None:
-        """Query vLLM `/v1/models` to read the server's real `max_model_len`."""
+        """Query vLLM `/v1/models` to read the EXACT target model's `max_model_len` (never borrows another model!)."""
         p = port if port is not None else self._next_port()
         if p in self._model_max_len_cache:
             return self._model_max_len_cache[p]
@@ -101,13 +101,11 @@ class VLLMClient:
             items = data.get("data") or []
             chosen: int | None = None
             for m in items:
-                if isinstance(m, dict):
+                if isinstance(m, dict) and m.get("id") == self.cfg.vllm_model:
                     ml = m.get("max_model_len")
                     if ml is not None:
-                        if m.get("id") == self.cfg.vllm_model or chosen is None:
-                            chosen = int(ml)
-                            if m.get("id") == self.cfg.vllm_model:
-                                break
+                        chosen = int(ml)
+                    break
             self._model_max_len_cache[p] = chosen
             return chosen
         except Exception:

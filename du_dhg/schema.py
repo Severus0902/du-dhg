@@ -166,6 +166,29 @@ def atom_premise_fingerprint(atom: "AtomicFact") -> str:
     return f"v={normalize_key(atom.value)}||p={normalize_key(atom.proposition)}||s={scope_part}"
 
 
+def is_provenance_grounded(provenance: str, raw_text: str) -> bool:
+    """Verify `scope_provenance` is genuinely grounded in the source raw turn text.
+
+    Accepts exact normalized substring match OR >=80% meaningful token coverage inside `raw_text`,
+    blocking arbitrary/fabricated non-empty provenance strings from creating spurious DISJOINT/SUBSUME edges.
+    """
+    np = normalize_key(provenance)
+    nr = normalize_key(raw_text)
+    if not np or not nr:
+        return False
+    if np in nr:
+        return True
+    # Extract meaningful Latin words (len>=2) and CJK bigrams/chars
+    latin_toks = [t for t in re.findall(r"[a-z0-9_]+", np) if len(t) >= 2]
+    cjk_chars = re.findall(r"[\u4e00-\u9fff]", np)
+    cjk_bigrams = [cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)]
+    units = latin_toks + (cjk_bigrams if cjk_bigrams else cjk_chars)
+    if not units:
+        return False
+    matched = sum(1 for u in units if u in nr)
+    return (matched / len(units)) >= 0.8
+
+
 def is_valid_anchor(anchor: str) -> bool:
     """Reject empty, single-char ASCII, or overly generic words as projection anchors."""
     norm = normalize_key(anchor)
@@ -235,6 +258,7 @@ class AtomicFact:
     value: str = ""                  # normalized rule value / polarity for same-slot comparison
     scope: dict[str, str] = field(default_factory=dict)  # explicit applicability conditions
     scope_provenance: str = ""       # verbatim span justifying scope (anti-spurious-split guard)
+    scope_provenance_verified: bool = True  # verified grounded in source raw unit text!
     valid_interval: str = "open"     # temporal validity window
     anchors: list[str] = field(default_factory=list)     # canonical projection anchor keys
     epistemic: str = "confirmed_long_term"
@@ -288,6 +312,8 @@ class ConditionalNode:
     value: str = ""
     scope: dict[str, str] = field(default_factory=dict)
     scope_provenance: str = ""
+    scope_provenance_source_id: str = ""
+    scope_provenance_verified: bool = True
     triggers: list[str] = field(default_factory=list)
     rationale: str = ""
     forbidden_scope: str = ""
@@ -444,6 +470,7 @@ class DUDHGBank:
             "state_edges_created": 0,
             "bridge_candidates_generated": 0,
             "bridge_candidates_verified": 0,
+            "bridge_rejected_invalid_premises": 0,
             "local_recalculations": 0,
             "hyperedges_recomputed": 0,
             "nodes_retracted": 0,
@@ -567,7 +594,7 @@ class DUDHGBank:
 
     def to_dict(self, include_vecs: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "version": "du-dhg-v3.3",
+            "version": "du-dhg-v3.4",
             "domain": self.domain,
             "user_id": self.user_id,
             "raw_units": [u.to_dict() for u in self.raw_units],

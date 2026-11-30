@@ -37,6 +37,7 @@ from .schema import (
     SupportHyperedge,
     canonicalize_slot,
     is_comparison_slot,
+    is_provenance_grounded,
     is_same_as_speaker,
     is_valid_anchor,
     normalize_key,
@@ -256,6 +257,8 @@ class DUDHGWriter:
 
             entity_val = str(a_dict.get("entity", "")).strip()[:80]
             slot_val = canonicalize_slot(str(a_dict.get("slot", "")).strip()[:80], entity=entity_val, proposition=prop)
+            raw_prov = str(a_dict.get("scope_provenance", "")).strip()[:200]
+            prov_verified = (not scope) or is_provenance_grounded(raw_prov, raw.text)
             atom = AtomicFact(
                 atom_id=bank.next_atom_id(),
                 source_id=sid,
@@ -268,7 +271,8 @@ class DUDHGWriter:
                 slot=slot_val,
                 value=str(a_dict.get("value", "")).strip()[:120],
                 scope=scope,
-                scope_provenance=str(a_dict.get("scope_provenance", "")).strip()[:200],
+                scope_provenance=raw_prov if prov_verified else "",
+                scope_provenance_verified=prov_verified,
                 anchors=anchors,
                 epistemic=epistemic,
                 confidence=float(a_dict.get("confidence", 0.85)),
@@ -574,6 +578,8 @@ class DUDHGWriter:
             value=atom.value,
             scope=dict(atom.scope),
             scope_provenance=atom.scope_provenance,
+            scope_provenance_source_id=atom.source_id,
+            scope_provenance_verified=atom.scope_provenance_verified,
             triggers=list(atom.triggers),
             rationale=atom.rationale,
             forbidden_scope=atom.forbidden_scope,
@@ -775,16 +781,15 @@ class DUDHGWriter:
             if conf < self.cfg.bridge_min_support_conf:
                 continue
 
-            # Restrict logical premises strictly to deduplicated atoms actually shown to the verifier!
+            # Fail-closed premise validation: if the verifier cites ANY unseen, nonexistent, or inactive
+            # atom ID in `logical_premise_ids`, REJECT the entire derived conclusion instead of silently
+            # pruning the illegal ID and registering an unverified subset!
             allowed_ids = {seed_atom.atom_id} | {p.atom_id for p in partners}
-            raw_pids = verdict.get("logical_premise_ids") or path_ids
-            premise_ids = list(
-                dict.fromkeys(
-                    pid
-                    for pid in raw_pids
-                    if pid in allowed_ids and pid in bank.atoms and bank.atoms[pid].status == "active"
-                )
-            )
+            raw_pids = [str(pid).strip() for pid in (verdict.get("logical_premise_ids") or path_ids) if str(pid).strip()]
+            if any((pid not in allowed_ids) or (pid not in bank.atoms) or (bank.atoms[pid].status != "active") for pid in raw_pids):
+                bank.stats["bridge_rejected_invalid_premises"] = bank.stats.get("bridge_rejected_invalid_premises", 0) + 1
+                continue
+            premise_ids = list(dict.fromkeys(raw_pids))
             if len(premise_ids) < 2:
                 continue
 
@@ -795,6 +800,14 @@ class DUDHGWriter:
                 entity=d_entity,
                 proposition=d_prop,
             )
+            d_scope = dict(verdict.get("scope") or seed_atom.scope)
+            d_prov = str(verdict.get("scope_provenance", seed_atom.scope_provenance)).strip()[:200]
+            prem_raw_corpus = "\n".join(
+                bank.raw_by_id[bank.atoms[pid].source_id].text
+                for pid in premise_ids
+                if bank.atoms[pid].source_id in bank.raw_by_id
+            )
+            d_prov_verified = (not d_scope) or is_provenance_grounded(d_prov, prem_raw_corpus)
             node = ConditionalNode(
                 node_id=bank.next_node_id(),
                 proposition=d_prop,
@@ -804,8 +817,10 @@ class DUDHGWriter:
                 entity=d_entity,
                 slot=d_slot,
                 value=str(verdict.get("value", "")).strip()[:120],
-                scope=dict(verdict.get("scope") or seed_atom.scope),
-                scope_provenance=str(verdict.get("scope_provenance", seed_atom.scope_provenance))[:200],
+                scope=d_scope,
+                scope_provenance=d_prov if d_prov_verified else "",
+                scope_provenance_source_id=seed_atom.source_id,
+                scope_provenance_verified=d_prov_verified,
                 triggers=[str(t).strip()[:120] for t in (verdict.get("triggers") or []) if str(t).strip()][:3],
                 rationale=str(verdict.get("rationale", ""))[:220],
                 support_bit=1,

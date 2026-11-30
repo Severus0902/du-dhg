@@ -1,32 +1,25 @@
-"""End-to-End Zero-Leakage Gate 0 / Gate 2 Benchmark Runner for DU-DHG v3.3.
+"""End-to-End Zero-Leakage Gate 0 / Gate 2 Benchmark Runner for DU-DHG v3.4.
 
-Resolves ALL Codex Round-2 Gate 0 & Gate 2 Audit Blockers:
-  1. Content-Addressed Bank Cache + Real Pool Verification:
-       Cache key hashes `(case_id, user_id, cutoff_timestamp, cutoff_mode, units JSON,
-       backend, model, disable_bridge, bridge params, schema_version)` and validates on load,
-       making strict/inclusive cache bleed impossible. Computes real `bank.content_hash()` and
-       verifies `same_seeds_verified` dynamically across `3b_group` and `arm_4_graph`.
-  2. Fail-Closed Strict Token Verification & Real Token Budgets:
-       - Pins ONE vLLM port per `(get_model_max_len, /tokenize, generate_with_usage)`.
-       - Enforces `effective_window = min(context_window, server_max_model_len)`.
-       - Rejects `/tokenize` failure, missing server `usage.prompt_tokens`, and precheck-vs-usage
-         discrepancies (e.g., precheck 200 -> usage 90 silent truncation!).
-       - Separates `input_truncation_violation` from `output_length_truncated` (`finish_reason=length`)
-         with explicit `--output-truncation-policy {fail,invalidate,keep}` and frozen denominators.
-       - Supports real token online budgets via `--evidence-token-budget` (e.g. 1500 / 3000 / 6000).
-  3. Data Contract & Baseline Completeness:
-       - Rejects hidden gold fields (`gold_letter`, `correct_answer`, `implicit_needs`, `requirement`,
-         `persona_doc`) in visible inputs, and blocks `structured_override` / external `query_scope`
-         unless `--allow-diagnostic-overrides` is explicitly passed.
-       - Supports `query_only`, `full_context`, `bm25_rag`, `raw_rag` (lightweight zero-Writer L0 path!),
-         `3a_no_bridge_graph`, `3b_group`, `arm_4_graph`, and `evidence_oracle`.
-  4. Official PAL-Bench RR Protocol & Strict MCQ Validation:
-       - Dedicated `pal_rr` task mode with official Requirement Restatement prompt, decoupled Judge
-         client (`--judge-*`), and official 2-requirement `0 / 0.5 / 1` -> `{0, 25, 50, 75, 100}` G-Score.
-       - Judge parse/empty `{}` failures are explicitly flagged (`judge_status="parse_error"`,
-         `judge_failures += 1`), NEVER silently scored as `0.0`.
-       - Strict MCQ validation enforces unique non-empty `A-D` options, complete gold coverage,
-         and unambiguous single-letter extraction (rejecting `"A or B"`).
+Closes ALL Codex Round-3 Gate 0 Blockers:
+  1. Input Snapshot, Duplicate-ID, & Exact Datetime Cutoff Integrity:
+       - Rejects duplicate `case_id` / `legacy_case_id` entries.
+       - Recomputes and verifies `snapshot_sha256` (and optional frozen manifest snapshot hashes!).
+       - Enforces exact `datetime` cutoff boundary (`parse_pal_timestamp`) on EVERY visible unit and
+         `log_timestamps` entry (blocking future or strict-mode equal-timestamp records from Full-Context!).
+       - Disallows `--allow-diagnostic-overrides` in `split="holdout"`.
+  2. Full Recipe Content-Addressed Bank Cache:
+       Hashes inputs, cutoff/mode, thinking flag, retriever URL, Writer/Bridge prompt digests,
+       prewrite/revocation thresholds, and verifies stored `bank_content_sha256` on load.
+  3. Zero-Tolerance Token Verification, Mandatory Server Max-Len, Single Unified Port, & Final Evidence Token Check:
+       - Exact zero-tolerance match by default (`allowed_token_bias=0`, catching `200 -> 195`!).
+       - Mandatory exact-model `max_model_len` from `/v1/models` (or explicit `--frozen-server-max-len`) in strict mode.
+       - ONE pinned vLLM port shared across evidence packing, `/v1/models`, `/tokenize`, and generation.
+       - Final concatenated evidence string verified strictly against `--evidence-token-budget` (recording `evidence_tokens`!).
+  4. PAL RR Status Propagation, Safe Judge Resilience, Independent vLLM Judge URL, & Airtight MCQ Validation:
+       - Rows with `eval_status != "ok"` (e.g. `output_truncated`) are NEVER sent to Judge (never enter `valid_graded_mean`).
+       - Per-arm predictions persist BEFORE Judge; transport errors record per-case `judge_failures` without losing predictions.
+       - Supports `official_single` (default for `pal_rr`) and `blind_multi_arm` Judge protocols + vLLM `--judge-base-url`.
+       - Rejects duplicate JSON `choice` keys (`{"choice":"A","choice":"B"}`) and multi-answer prose (`Answer: A. Choice: B`).
 """
 from __future__ import annotations
 
@@ -37,6 +30,7 @@ import math
 import random
 import re
 import time
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -57,7 +51,12 @@ from du_dhg import (
     extract_json_object,
 )
 from du_dhg.llm_clients import dot_product
-from eval.splits import assert_split_clean
+from du_dhg.prompts import ATOMIC_WRITER_PROMPT, BRIDGE_VERIFIER_PROMPT
+from eval.splits import (
+    assert_split_clean,
+    compute_units_snapshot_sha256,
+    parse_pal_timestamp,
+)
 
 SUPPORTED_ARMS = (
     "query_only",
@@ -95,8 +94,19 @@ OPEN_QA_SYSTEM_PROMPT = (
     "scenarios apply."
 )
 
-PAL_OFFICIAL_GSCORE_JUDGE_SYSTEM = (
-    "You are an impartial evaluator for PAL-Bench Requirement Restatement (Official G-Score Protocol).\n"
+PAL_OFFICIAL_SINGLE_JUDGE_SYSTEM = (
+    "You are an impartial evaluator for PAL-Bench Requirement Restatement (Official Single-Response G-Score Protocol).\n"
+    "Evaluate how accurately the assistant's restated requirements cover EACH of the two ground-truth implicit "
+    "requirements (`req_1`, `req_2`) independently:\n"
+    "  - 1.0: Fully and accurately captures the requirement without violating constraints.\n"
+    "  - 0.5: Partially captures the requirement or omits important qualifiers/conditions.\n"
+    "  - 0.0: Misses the requirement, stays generic, or contradicts/violates the constraint.\n"
+    "The combined G-Score is `50 * (req_1 + req_2)` in {0, 25, 50, 75, 100}.\n"
+    "Output STRICT valid JSON ONLY: {\"req_1\": 0|0.5|1, \"req_2\": 0|0.5|1, \"reason\": \"concise rationale\"}."
+)
+
+PAL_BLIND_MULTI_ARM_JUDGE_SYSTEM = (
+    "You are an impartial evaluator for PAL-Bench Requirement Restatement (Modified Multi-Arm Blind G-Score Protocol).\n"
     "For each anonymized system output (`System_A`, `System_B`, ...), evaluate how accurately its restated "
     "requirements cover EACH of the two ground-truth implicit requirements (`req_1`, `req_2`) independently:\n"
     "  - 1.0: Fully and accurately captures the requirement without violating constraints.\n"
@@ -117,25 +127,50 @@ def _load_cases(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def _load_allowed_ids(path: Path) -> set[str]:
+def _load_allowed_manifest(path: Path) -> tuple[set[str], dict[str, str]]:
+    """Load frozen allowed IDs AND optional `case_id -> expected_snapshot_sha256` bindings."""
     data = json.loads(path.read_text(encoding="utf-8"))
+    ids: set[str] = set()
+    snap_hashes: dict[str, str] = {}
+
+    def _register_item(item: Any) -> None:
+        if isinstance(item, dict):
+            cid = str(item.get("case_id") or "").strip()
+            lcid = str(item.get("legacy_case_id") or "").strip()
+            sh = str(item.get("snapshot_sha256") or "").strip()
+            if cid:
+                ids.add(cid)
+                if sh:
+                    snap_hashes[cid] = sh
+            if lcid:
+                ids.add(lcid)
+                if sh:
+                    snap_hashes[lcid] = sh
+        else:
+            s = str(item).strip()
+            if s:
+                ids.add(s)
+
     if isinstance(data, list):
-        return {str(x["case_id"] if isinstance(x, dict) else x) for x in data}
+        for x in data:
+            _register_item(x)
+        return ids, snap_hashes
     if isinstance(data, dict):
         if "case_ids" in data:
-            return {str(x) for x in data["case_ids"]}
+            for x in data["case_ids"]:
+                _register_item(x)
         if "cases" in data:
-            ids: set[str] = set()
             for x in data["cases"]:
-                if isinstance(x, dict):
-                    if x.get("case_id"):
-                        ids.add(str(x["case_id"]))
-                    if x.get("legacy_case_id"):
-                        ids.add(str(x["legacy_case_id"]))
-                else:
-                    ids.add(str(x))
-            return ids
-        return {str(k) for k in data.keys()}
+                _register_item(x)
+        if "snapshot_hashes" in data and isinstance(data["snapshot_hashes"], dict):
+            for k, v in data["snapshot_hashes"].items():
+                snap_hashes[str(k)] = str(v)
+        if not ids:
+            for k, v in data.items():
+                ids.add(str(k))
+                if isinstance(v, dict) and v.get("snapshot_sha256"):
+                    snap_hashes[str(k)] = str(v["snapshot_sha256"])
+        return ids, snap_hashes
     raise ValueError(f"Unsupported allowed-manifest format in {path}")
 
 
@@ -150,36 +185,82 @@ def _percentile(values: list[float], pct: float) -> float:
 def _approx_tokens(text: str) -> int:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin = len(re.findall(r"[A-Za-z0-9_]+", text))
-    return max(1, int(cjk * 1.2 + latin * 1.35))
+    return max(1, int(cjk * 1.2 + latin * 1.35)) if text else 0
+
+
+def _parse_json_no_duplicate_keys(raw_text: str) -> tuple[dict[str, Any] | None, bool]:
+    """Parse JSON object strictly rejecting duplicate keys (returns `(obj, had_duplicate_key)`)."""
+    s = (raw_text or "").strip()
+    if "```" in s:
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, re.S)
+        if m:
+            s = m.group(1).strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None, False
+
+    dup_found = False
+
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal dup_found
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                dup_found = True
+            out[k] = v
+        return out
+
+    try:
+        obj = json.loads(s, object_pairs_hook=_hook)
+        if dup_found:
+            return None, True
+        return (obj if isinstance(obj, dict) else None), False
+    except Exception:
+        return None, False
 
 
 def parse_mcq_choice(raw_text: str) -> str | None:
-    """Strictly parse a single unambiguous MCQ choice in {A, B, C, D}.
+    """Strictly parse a SINGLE unambiguous MCQ choice in {A, B, C, D}.
 
-    Explicitly rejects ambiguous outputs such as `"A or B"`, `"A/B"`, or multiple option letters.
+    Rejects:
+      - Duplicate JSON keys (e.g. `{"choice": "A", "choice": "B"}`);
+      - Ambiguous prose (`"A or B"`, `"A/B"`, `"Answer: A. Choice: B"`);
+      - Multiple competing choice/answer declarations.
     """
     s = (raw_text or "").strip()
     if not s:
         return None
-    obj = extract_json_object(s)
-    if obj is not None:
-        ch = obj.get("choice")
-        if not isinstance(ch, str):
+
+    # 1. Strict JSON object check first
+    if "{" in s and "}" in s:
+        obj, had_dup = _parse_json_no_duplicate_keys(s)
+        if had_dup:
             return None
-        ch_clean = ch.strip().upper()
-        if ch_clean in ("A", "B", "C", "D"):
-            return ch_clean
+        if obj is not None:
+            ch = obj.get("choice")
+            if not isinstance(ch, str):
+                return None
+            ch_clean = ch.strip().upper()
+            return ch_clean if ch_clean in ("A", "B", "C", "D") else None
+        # Malformed JSON wrapper -> fail closed
         return None
 
-    # Reject ambiguous multi-option expressions in non-JSON prose (e.g. "A or B", "A/B", "A, B")
+    # 2. Reject multi-option expressions (`A or B`, `A/B`, `Answer: A. Choice: B`)
     if re.search(r"\b[ABCD]\s*(?:or|/|&|,|and)\s*[ABCD]\b", s, re.I):
         return None
-    m = re.match(r"^\s*([ABCD])\s*(?:[\.\):]\s*.*)?$", s)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"(?:^|\b)(?:choice|answer)\s*[:=]\s*[\"']?([ABCD])[\"']?(?:\s|$|[\.,])", s, re.I)
-    if m2:
-        return m2.group(1).upper()
+
+    labeled_matches = re.findall(r"(?:^|\b)(?:choice|answer|option)\s*[:=]\s*[\"']?([ABCD])[\"']?\b", s, re.I)
+    if labeled_matches:
+        unique = {m.upper() for m in labeled_matches}
+        # Reject if multiple distinct answers or repeated conflicting labels appear
+        if len(unique) != 1 or len(labeled_matches) > 1:
+            return None
+        return labeled_matches[0].upper()
+
+    # 3. Standalone single letter ONLY (e.g. "A", "A.", "(A)")
+    m_single = re.match(r"^\s*\(?([ABCD])\)?\s*\.?\s*$", s)
+    if m_single:
+        return m_single.group(1)
+
     return None
 
 
@@ -187,13 +268,39 @@ def validate_case_data_contract(
     cases: list[dict[str, Any]],
     *,
     task_mode: str,
+    split: str,
     gold_map: dict[str, Any] | None,
     allow_diagnostic_overrides: bool,
+    allowed_snapshot_hashes: dict[str, str] | None = None,
+    expected_case_count: int | None = None,
 ) -> None:
-    """Enforce strict visible-input contract, MCQ integrity, and complete gold coverage."""
+    """Enforce airtight visible-input integrity, zero duplicates, exact cutoff bounds, & MCQ/gold contracts."""
+    if split == "holdout" and allow_diagnostic_overrides:
+        raise ValueError("DATA CONTRACT VIOLATION: `--allow-diagnostic-overrides` is forbidden in `split='holdout'`!")
+
+    if expected_case_count is not None:
+        if len(cases) != expected_case_count:
+            raise ValueError(f"FROZEN COUNT MISMATCH: expected {expected_case_count} cases, got {len(cases)}")
+        if task_mode == "mcq" and gold_map is None:
+            raise ValueError("MISSING MCQ GOLD: `--expected-case-count` requires `--gold` for strict scoring")
+
+    seen_cids: set[str] = set()
+    seen_lcids: set[str] = set()
+
     for idx, c in enumerate(cases):
-        cid = str(c.get("case_id", f"case_{idx:04d}"))
-        # 1. Zero hidden gold leakage inside visible cases
+        cid = str(c.get("case_id", f"case_{idx:04d}")).strip()
+        lcid = str(c.get("legacy_case_id") or "").strip()
+
+        # 1. Duplicate ID rejection
+        if cid in seen_cids:
+            raise ValueError(f"DUPLICATE CASE ID DETECTED: {cid!r}")
+        seen_cids.add(cid)
+        if lcid:
+            if lcid in seen_lcids:
+                raise ValueError(f"DUPLICATE LEGACY CASE ID DETECTED: {lcid!r}")
+            seen_lcids.add(lcid)
+
+        # 2. Zero hidden gold leakage inside visible cases
         leaked_keys = FORBIDDEN_VISIBLE_KEYS & set(c.keys())
         if leaked_keys:
             raise ValueError(f"DATA CONTRACT VIOLATION ({cid}): forbidden gold fields in visible input: {sorted(leaked_keys)}")
@@ -211,11 +318,60 @@ def validate_case_data_contract(
                         "pass --allow-diagnostic-overrides for synthetic/diagnostic runs only."
                     )
 
-        # 2. Strict MCQ option & gold validation
+        # 3. Recompute & verify `snapshot_sha256` against case header AND frozen manifest!
+        actual_snap = compute_units_snapshot_sha256(units)
+        declared_snap = str(c.get("snapshot_sha256") or "").strip()
+        if declared_snap and declared_snap != actual_snap:
+            raise ValueError(
+                f"SNAPSHOT SHA-256 MISMATCH ({cid}): declared={declared_snap}, recomputed={actual_snap}"
+            )
+        if allowed_snapshot_hashes:
+            exp_snap = allowed_snapshot_hashes.get(cid) or (allowed_snapshot_hashes.get(lcid) if lcid else None)
+            if exp_snap and exp_snap != actual_snap:
+                raise ValueError(
+                    f"FROZEN MANIFEST SNAPSHOT MISMATCH ({cid}): expected={exp_snap}, recomputed={actual_snap}"
+                )
+
+        # 4. Exact datetime cutoff enforcement on EVERY visible unit & log timestamp!
+        cutoff_raw = str(c.get("cutoff_timestamp") or "").strip()
+        if cutoff_raw:
+            cutoff_dt = parse_pal_timestamp(cutoff_raw)
+            cmode = str(c.get("cutoff_mode") or "strict").strip()
+            if cmode not in ("strict", "inclusive"):
+                raise ValueError(f"INVALID cutoff_mode={cmode!r} on case={cid!r}")
+            for u in units:
+                u_sid = u.get("source_id", "?")
+                utype = str(u.get("unit_type") or "dialogue").strip().lower()
+                ts_list = list(u.get("log_timestamps") or [])
+                if u.get("timestamp"):
+                    ts_list.append(u["timestamp"])
+                if not ts_list:
+                    raise ValueError(f"MISSING UNIT TIMESTAMP ({cid} | {u_sid}) under cutoff={cutoff_raw!r}")
+                for ts_val in ts_list:
+                    u_dt = parse_pal_timestamp(ts_val)
+                    if cmode == "strict":
+                        if u_dt >= cutoff_dt:
+                            raise ValueError(
+                                f"CUTOFF VIOLATION ({cid} | {u_sid} | strict): unit timestamp {ts_val!r} >= cutoff {cutoff_raw!r}"
+                            )
+                    else:
+                        if utype == "dialogue" and u_dt >= cutoff_dt:
+                            raise ValueError(
+                                f"CUTOFF VIOLATION ({cid} | {u_sid} | inclusive dialogue): {ts_val!r} >= cutoff {cutoff_raw!r}"
+                            )
+                        if u_dt > cutoff_dt:
+                            raise ValueError(
+                                f"CUTOFF VIOLATION ({cid} | {u_sid} | inclusive): unit timestamp {ts_val!r} > cutoff {cutoff_raw!r}"
+                            )
+
+        # 5. Strict MCQ option & gold text mapping validation
         if task_mode == "mcq":
             opts = c.get("options")
             if not isinstance(opts, dict) or set(opts.keys()) != {"A", "B", "C", "D"}:
-                raise ValueError(f"INVALID MCQ OPTIONS ({cid}): expected exact keys A/B/C/D, got {sorted(opts.keys()) if isinstance(opts, dict) else type(opts).__name__}")
+                raise ValueError(
+                    f"INVALID MCQ OPTIONS ({cid}): expected exact keys A/B/C/D, "
+                    f"got {sorted(opts.keys()) if isinstance(opts, dict) else type(opts).__name__}"
+                )
             vals = [str(opts[k]).strip() for k in ("A", "B", "C", "D")]
             if any(not v for v in vals) or len(set(vals)) != 4:
                 raise ValueError(f"INVALID MCQ OPTIONS ({cid}): options must be 4 distinct non-empty strings")
@@ -227,6 +383,12 @@ def validate_case_data_contract(
                 gl = str(g.get("gold_letter", "")).strip().upper()
                 if gl not in ("A", "B", "C", "D"):
                     raise ValueError(f"INVALID MCQ GOLD LETTER ({cid}): got {gl!r}, expected A/B/C/D")
+                if g.get("correct_answer") is not None:
+                    expected_text = str(g["correct_answer"]).strip()
+                    if expected_text and str(opts[gl]).strip() != expected_text:
+                        raise ValueError(
+                            f"MCQ GOLD TEXT MISMATCH ({cid}): options[{gl!r}] does not match gold correct_answer"
+                        )
 
 
 def _compute_cache_key_sha256(
@@ -239,14 +401,14 @@ def _compute_cache_key_sha256(
     cfg: DUDHGConfig,
 ) -> str:
     payload = {
-        "schema_version": "du-dhg-v3.3",
+        "schema_version": "du-dhg-v3.4",
         "case_id": str(case.get("case_id", "")),
         "user_id": str(case.get("user_id", "")),
         "domain": str(case.get("domain", "")),
         "speaker_name": str(case.get("speaker_name", "user")),
         "cutoff_timestamp": str(case.get("cutoff_timestamp", "")),
         "cutoff_mode": str(case.get("cutoff_mode", "")),
-        "snapshot_sha256": str(case.get("snapshot_sha256", "")),
+        "snapshot_sha256": compute_units_snapshot_sha256(units),
         "units": [
             {
                 "source_id": u.get("source_id"),
@@ -261,6 +423,17 @@ def _compute_cache_key_sha256(
         ],
         "backend": backend,
         "model_id": model_id,
+        "enable_thinking": cfg.enable_thinking,
+        "retriever_url": cfg.retriever_url if backend != "offline" else "local_hash_bm25",
+        "writer_prompt_sha256": hashlib.sha256(ATOMIC_WRITER_PROMPT.encode("utf-8")).hexdigest(),
+        "bridge_prompt_sha256": hashlib.sha256(BRIDGE_VERIFIER_PROMPT.encode("utf-8")).hexdigest(),
+        "prewrite_top_atoms": cfg.prewrite_top_atoms,
+        "prewrite_recent_l1": cfg.prewrite_recent_l1,
+        "prewrite_max_l1_candidates": cfg.prewrite_max_l1_candidates,
+        "revoke_gate_top1": cfg.revoke_gate_top1,
+        "revoke_gate_top2": cfg.revoke_gate_top2,
+        "revoke_fallback_gate": cfg.revoke_fallback_gate,
+        "supersede_gate": cfg.supersede_gate,
         "disable_bridge": disable_bridge,
         "bridge_kr": cfg.bridge_kr,
         "bridge_max_hops": cfg.bridge_max_hops,
@@ -278,40 +451,74 @@ def _pack_evidence_blocks(
     max_tokens: int | None,
     token_count_fn: Callable[[str], int] | None,
 ) -> dict[str, Any]:
+    """Pack evidence blocks verifying the COMPLETE CONCATENATED STRING against exact budget."""
     blocks: list[str] = []
     sids: list[str] = []
+
     if max_tokens is not None and token_count_fn is not None:
-        used_tok = token_count_fn(header)
+        def _render(b_list: list[str]) -> str:
+            return header + "\n\n---\n\n".join(b_list) if b_list else header
+
         for sid, text in items:
             block = f"[{sid}]\n{text}"
-            btok = token_count_fn(block)
-            if used_tok + btok > max_tokens and blocks:
-                break
-            if used_tok + btok <= max_tokens:
+            cand = _render(blocks + [block])
+            if token_count_fn(cand) <= max_tokens:
                 blocks.append(block)
                 sids.append(sid)
-                used_tok += btok
             elif not blocks:
-                # Truncate single oversized block cleanly to stay strictly within token budget
-                clipped = block
-                while len(clipped) > 80 and token_count_fn(header + clipped) > max_tokens:
-                    clipped = clipped[: int(len(clipped) * 0.8)]
-                blocks.append(clipped)
-                sids.append(sid)
+                # Binary-search exact fit on the COMPLETE merged string (zero arbitrary 80-char floor!)
+                lo, hi = 0, len(block)
+                best_prefix = ""
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    if token_count_fn(header + block[:mid]) <= max_tokens:
+                        best_prefix = block[:mid]
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                if best_prefix:
+                    blocks.append(best_prefix)
+                    sids.append(sid)
                 break
-        ctx = header + ("\n\n---\n\n".join(blocks) if blocks else "(No historical evidence fits budget.)")
-        return {"context": ctx, "selected_source_ids": sids, "context_chars": len(ctx)}
+            else:
+                break
+
+        ctx = _render(blocks)
+        if token_count_fn(ctx) > max_tokens:
+            lo, hi = 0, len(ctx)
+            best_ctx = ""
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if token_count_fn(ctx[:mid]) <= max_tokens:
+                    best_ctx = ctx[:mid]
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            ctx = best_ctx
+            if not ctx:
+                sids = []
+        return {
+            "context": ctx,
+            "selected_source_ids": sids,
+            "context_chars": len(ctx),
+            "evidence_tokens": token_count_fn(ctx),
+        }
 
     used = len(header)
     for sid, text in items:
         block = f"[{sid}]\n{text}"
-        if used + len(block) + 7 > max_chars and blocks:
+        sep = 7 if blocks else 0
+        if used + sep + len(block) > max_chars and blocks:
             break
-        blocks.append(block[: max(400, max_chars - used)])
+        remain = max(0, max_chars - used - sep)
+        if remain <= 0:
+            break
+        clipped = block[:remain]
+        blocks.append(clipped)
         sids.append(sid)
-        used += len(blocks[-1]) + 7
+        used += sep + len(clipped)
     ctx = (header + "\n\n---\n\n".join(blocks))[:max_chars]
-    return {"context": ctx, "selected_source_ids": sids, "context_chars": len(ctx)}
+    return {"context": ctx, "selected_source_ids": sids, "context_chars": len(ctx), "evidence_tokens": None}
 
 
 def _build_full_context(units: list[dict[str, Any]]) -> dict[str, Any]:
@@ -321,6 +528,7 @@ def _build_full_context(units: list[dict[str, Any]]) -> dict[str, Any]:
         "context": ctx,
         "selected_source_ids": [u["source_id"] for u in units],
         "context_chars": len(ctx),
+        "evidence_tokens": None,
     }
 
 
@@ -356,15 +564,21 @@ def _build_lightweight_raw_rag(
     token_count_fn: Callable[[str], int] | None,
     cached_bank: DUDHGBank | None = None,
 ) -> dict[str, Any]:
-    """Zero-Writer lightweight Dense+BM25+Rerank raw retrieval (never charges Writer LLM cost!)."""
     if not units:
-        return {"context": "=== Retrieved History (Hybrid Raw-RAG) ===\n(No history.)", "selected_source_ids": [], "context_chars": 0}
+        ctx = "=== Retrieved History (Hybrid Raw-RAG) ===\n(No history.)"
+        return {
+            "context": ctx,
+            "selected_source_ids": [],
+            "context_chars": len(ctx),
+            "evidence_tokens": token_count_fn(ctx) if token_count_fn else None,
+        }
     texts = [u["text"] for u in units]
     q_vec = embed_fn([query])[0]
-    if cached_bank is not None and len(cached_bank.raw_vecs) == len(units):
-        raw_vecs = cached_bank.raw_vecs
-    else:
-        raw_vecs = embed_fn(texts)
+    raw_vecs = (
+        cached_bank.raw_vecs
+        if (cached_bank is not None and len(cached_bank.raw_vecs) == len(units))
+        else embed_fn(texts)
+    )
     raw_bm25 = SimpleBM25(texts).scores(query)
     pool_scores = [dot_product(raw_vecs[i], q_vec) + 0.3 * raw_bm25[i] for i in range(len(units))]
     top_idx = sorted(range(len(units)), key=lambda i: -pool_scores[i])[: min(cfg.dense_top_n, len(units))]
@@ -381,7 +595,6 @@ def _build_lightweight_raw_rag(
 
 
 def _build_evidence_oracle_context(case: dict[str, Any], units: list[dict[str, Any]]) -> dict[str, Any]:
-    """Verified Evidence-Given Oracle diagnostic arm (uses audited evidence source_ids ONLY, never gold labels)."""
     oracle_sids = case.get("oracle_evidence_source_ids")
     if not isinstance(oracle_sids, list) or not oracle_sids:
         raise ValueError(f"evidence_oracle arm requires non-empty `oracle_evidence_source_ids` on case={case.get('case_id')!r}")
@@ -391,7 +604,7 @@ def _build_evidence_oracle_context(case: dict[str, Any], units: list[dict[str, A
         raise ValueError(f"evidence_oracle references unknown source_id(s) {missing} on case={case.get('case_id')!r}")
     blocks = [f"[{s}]\n{by_sid[s]}" for s in oracle_sids]
     ctx = "=== Verified Evidence Units (Oracle) ===\n" + "\n\n---\n\n".join(blocks)
-    return {"context": ctx, "selected_source_ids": list(oracle_sids), "context_chars": len(ctx)}
+    return {"context": ctx, "selected_source_ids": list(oracle_sids), "context_chars": len(ctx), "evidence_tokens": None}
 
 
 def _build_reader_prompt(case: dict[str, Any], context: str, *, task_mode: str) -> tuple[str, str]:
@@ -433,7 +646,6 @@ def _run_offline_reader(case: dict[str, Any], context: str, *, task_mode: str) -
 
 
 def _split_pal_gold_requirements(gold_entry: dict[str, Any]) -> tuple[str, str]:
-    """Extract the two official PAL-Bench requirements `(req_1, req_2)` for 0/0.5/1 scoring."""
     raw_req = gold_entry.get("requirement")
     if isinstance(raw_req, list) and len(raw_req) >= 2:
         return str(raw_req[0]), str(raw_req[1])
@@ -446,7 +658,6 @@ def _split_pal_gold_requirements(gold_entry: dict[str, Any]) -> tuple[str, str]:
     if isinstance(raw_needs, dict) and len(raw_needs) >= 2:
         vals = list(raw_needs.values())
         return str(vals[0]), str(vals[1])
-    # Fallback split if serialized as numbered/semicolon string
     combined = str(raw_req or raw_needs or "").strip()
     parts = [p.strip() for p in re.split(r"\n+|；|;", combined) if p.strip()]
     if len(parts) >= 2:
@@ -455,7 +666,6 @@ def _split_pal_gold_requirements(gold_entry: dict[str, Any]) -> tuple[str, str]:
 
 
 def _parse_pal_judge_entry(entry: Any) -> tuple[float | None, str]:
-    """Validate official PAL 2-requirement `{0, 0.5, 1}` judge JSON; NEVER coerce missing/invalid to 0!"""
     if not isinstance(entry, dict):
         return None, "missing_or_non_dict_entry"
     r1 = entry.get("req_1")
@@ -470,6 +680,24 @@ def _parse_pal_judge_entry(entry: Any) -> tuple[float | None, str]:
     if v1 not in (0.0, 0.5, 1.0) or v2 not in (0.0, 0.5, 1.0):
         return None, f"out_of_scale_scores:({v1},{v2})"
     return round(50.0 * (v1 + v2), 2), "ok"
+
+
+def _build_judge_client(judge_backend: str, judge_model: str | None, judge_base_url: str | None) -> Any:
+    """Construct independent Judge client properly supporting BOTH vLLM host:port URLs AND OpenAI API URLs."""
+    j_cfg = DUDHGConfig()
+    if judge_model:
+        j_cfg.api_model = judge_model
+        j_cfg.vllm_model = judge_model
+    if judge_base_url:
+        if judge_backend == "vllm":
+            parsed = urllib.parse.urlparse(judge_base_url if "://" in judge_base_url else f"http://{judge_base_url}")
+            if not parsed.hostname or not parsed.port:
+                raise ValueError(f"Invalid vLLM --judge-base-url={judge_base_url!r}; expected http://host:port")
+            j_cfg.vllm_host = parsed.hostname
+            j_cfg.vllm_ports = [int(parsed.port)]
+        else:
+            j_cfg.api_base_url = judge_base_url
+    return VLLMClient(j_cfg) if judge_backend == "vllm" else OpenAIChatClient(j_cfg)
 
 
 def run_benchmark_suite(
@@ -488,19 +716,25 @@ def run_benchmark_suite(
     max_context_chars: int = 12000,
     evidence_token_budget: int | None = None,
     context_window: int = 32768,
+    frozen_server_max_len: int | None = None,
+    allowed_token_bias: int = 0,
     max_gen_tokens: int = 512,
     strict_token_check: bool = False,
-    output_truncation_policy: str = "invalidate",  # "fail" | "invalidate" | "keep"
+    output_truncation_policy: str = "invalidate",
     run_blind_judge: bool = False,
+    pal_judge_protocol: str = "official_single",  # "official_single" | "blind_multi_arm"
     allow_diagnostic_overrides: bool = False,
     quarantine_manifest_path: Path | None = None,
     allowed_manifest_ids: set[str] | None = None,
+    allowed_snapshot_hashes: dict[str, str] | None = None,
     extra_quarantine_ids: set[str] | None = None,
+    expected_case_count: int | None = None,
     cfg_override: DUDHGConfig | None = None,
     llm_client_override: Any = None,
     judge_client_override: Any = None,
     embed_fn_override: Callable[[list[str]], list[list[float]]] | None = None,
     rerank_fn_override: Callable[[str, list[str], int], list[tuple[int, float]]] | None = None,
+    token_count_fn_override: Callable[[str], int] | None = None,
 ) -> dict[str, Any]:
     """Programmatic entry point for Gate 0 / Gate 2 end-to-end execution and testing."""
     for a in arms:
@@ -508,6 +742,8 @@ def run_benchmark_suite(
             raise ValueError(f"Unsupported arm={a!r}; expected one of {SUPPORTED_ARMS}")
     if output_truncation_policy not in ("fail", "invalidate", "keep"):
         raise ValueError(f"Unsupported output_truncation_policy={output_truncation_policy!r}")
+    if pal_judge_protocol not in ("official_single", "blind_multi_arm"):
+        raise ValueError(f"Unsupported pal_judge_protocol={pal_judge_protocol!r}")
 
     assert_split_clean(
         cases,
@@ -520,8 +756,11 @@ def run_benchmark_suite(
     validate_case_data_contract(
         cases,
         task_mode=task_mode,
+        split=split,
         gold_map=gold_map,
         allow_diagnostic_overrides=allow_diagnostic_overrides,
+        allowed_snapshot_hashes=allowed_snapshot_hashes,
+        expected_case_count=expected_case_count,
     )
 
     cfg = cfg_override or DUDHGConfig(
@@ -556,6 +795,15 @@ def run_benchmark_suite(
             rerank_fn = rerank_fn_override or ret_cli.rerank
         gen_fn = llm_cli.generate
         model_id = cfg.vllm_model if backend == "vllm" else cfg.api_model
+
+    # Upfront Judge pre-flight check (never silently skip `--run-blind-judge`!)
+    if run_blind_judge:
+        if task_mode not in ("pal_rr", "open_qa"):
+            raise ValueError(f"--run-blind-judge requires task_mode in ('pal_rr', 'open_qa'), got {task_mode!r}")
+        if gold_map is None:
+            raise ValueError("--run-blind-judge requires --gold (cannot silently skip grading)")
+        if judge_cli is None:
+            raise ValueError("--run-blind-judge requires an active judge client (non-offline or judge_client_override)")
 
     writer_full = DUDHGWriter(generate_fn=gen_fn, embed_fn=embed_fn, rerank_fn=rerank_fn, cfg=cfg)
     cfg_nobridge = DUDHGConfig(**{**cfg.__dict__, "bridge_enabled": False})
@@ -603,7 +851,8 @@ def run_benchmark_suite(
                 and meta.get("unit_source_ids") == expected_sids
             ):
                 loaded = DUDHGBank.from_dict(raw_obj)
-                return loaded, round((time.perf_counter() - t0) * 1000.0, 2), cache_key
+                if not meta.get("bank_content_sha256") or loaded.content_hash() == meta.get("bank_content_sha256"):
+                    return loaded, round((time.perf_counter() - t0) * 1000.0, 2), cache_key
 
         bank = DUDHGBank(domain=case.get("domain", benchmark), user_id=case_id)
         active_writer = writer_nobridge if use_nobridge else writer_full
@@ -625,6 +874,7 @@ def run_benchmark_suite(
             payload = bank.to_dict(include_vecs=True)
             payload["_cache_meta"] = {
                 "cache_key_sha256": cache_key,
+                "bank_content_sha256": bank.content_hash(),
                 "case_id": case_id,
                 "cutoff_timestamp": str(case.get("cutoff_timestamp", "")),
                 "cutoff_mode": str(case.get("cutoff_mode", "")),
@@ -636,18 +886,6 @@ def run_benchmark_suite(
     for idx, case in enumerate(cases):
         case_id = str(case.get("case_id", f"case_{idx:04d}"))
         units = case.get("history_units") or case.get("units") or []
-
-        # Token counter helper for evidence budget packing (pinned to single vLLM port if live)
-        pinned_port_for_pack = llm_cli.pin_port() if (backend == "vllm" and hasattr(llm_cli, "pin_port")) else None
-
-        def _pack_tok_fn(text: str) -> int:
-            if backend == "vllm" and hasattr(llm_cli, "count_tokens"):
-                cnt = llm_cli.count_tokens(text, port=pinned_port_for_pack, strict=strict_token_check)
-                if cnt is not None:
-                    return cnt
-            return _approx_tokens(text)
-
-        tok_fn = _pack_tok_fn if evidence_token_budget is not None else None
 
         shared_bank: DUDHGBank | None = None
         write_ms = 0.0
@@ -670,13 +908,34 @@ def run_benchmark_suite(
         seeds_by_arm: dict[str, list[str]] = {}
 
         for arm in arms:
+            # Pin ONE SINGLE server port for ALL calls of this (case, arm):
+            # evidence token packing + /v1/models + /tokenize + generate_with_usage!
+            call_port = llm_cli.pin_port() if (backend == "vllm" and hasattr(llm_cli, "pin_port")) else None
+
+            def _make_tok_fn(pinned_p: int | None) -> Callable[[str], int]:
+                if token_count_fn_override is not None:
+                    return token_count_fn_override
+
+                def _fn(text: str) -> int:
+                    if not text:
+                        return 0
+                    if backend == "vllm" and hasattr(llm_cli, "count_tokens"):
+                        cnt = llm_cli.count_tokens(text, port=pinned_p, strict=strict_token_check)
+                        if cnt is not None:
+                            return cnt
+                    return _approx_tokens(text)
+
+                return _fn
+
+            tok_fn = _make_tok_fn(call_port) if (evidence_token_budget is not None or token_count_fn_override is not None) else None
+
             t_r0 = time.perf_counter()
             expansion_ops = 0
             extra_meta: dict[str, Any] = {}
             arm_write_ms = 0.0
 
             if arm == "query_only":
-                ctx_info = {"context": "(No historical memory provided.)", "selected_source_ids": [], "context_chars": 0}
+                ctx_info = {"context": "(No historical memory provided.)", "selected_source_ids": [], "context_chars": 0, "evidence_tokens": 0}
             elif arm == "full_context":
                 ctx_info = _build_full_context(units)
             elif arm == "bm25_rag":
@@ -689,7 +948,6 @@ def run_benchmark_suite(
                     top_k=cfg.final_top_k,
                 )
             elif arm == "raw_rag":
-                # Zero-Writer lightweight hybrid Dense+BM25+Rerank path!
                 ctx_info = _build_lightweight_raw_rag(
                     units,
                     case["query"],
@@ -716,6 +974,7 @@ def run_benchmark_suite(
                     "context": asm["context"],
                     "selected_source_ids": asm["selected_source_ids"],
                     "context_chars": asm["context_chars"],
+                    "evidence_tokens": asm.get("evidence_tokens"),
                 }
                 expansion_ops = ret.expansion_ops
                 extra_meta = {
@@ -739,6 +998,7 @@ def run_benchmark_suite(
                     "context": asm["context"],
                     "selected_source_ids": asm["selected_source_ids"],
                     "context_chars": asm["context_chars"],
+                    "evidence_tokens": asm.get("evidence_tokens"),
                 }
                 expansion_ops = ret.expansion_ops
                 extra_meta = {
@@ -753,33 +1013,58 @@ def run_benchmark_suite(
 
             retrieve_ms = round((time.perf_counter() - t_r0) * 1000.0, 2)
 
-            # End-to-end Reader generation + FAIL-CLOSED token verification
+            # Final assembled evidence token audit (verifies COMPLETE merged evidence string!)
+            evidence_tokens: int | None = None
+            evidence_budget_violation = False
+            if tok_fn is not None and arm not in ("query_only", "full_context", "evidence_oracle"):
+                evidence_tokens = tok_fn(ctx_info["context"])
+                if evidence_token_budget is not None and evidence_tokens > evidence_token_budget:
+                    evidence_budget_violation = True
+                    if strict_token_check:
+                        raise ValueError(
+                            f"EVIDENCE TOKEN BUDGET EXCEEDED ({arm} | {case_id}): "
+                            f"evidence_tokens={evidence_tokens} > budget={evidence_token_budget}"
+                        )
+
+            # End-to-end Reader generation + ZERO-TOLERANCE FAIL-CLOSED token verification
             answer_text = ""
             pred_choice: str | None = None
             finish_reason = "skipped"
             prompt_tokens = 0
             completion_tokens = 0
             tokenized_precheck: int | None = None
-            server_max_model_len: int | None = None
+            server_max_model_len: int | None = frozen_server_max_len
             effective_window = context_window
-            input_truncation_violation = False
+            input_truncation_violation = evidence_budget_violation
             output_length_truncated = False
             truncation_reasons: list[str] = []
-            eval_status = "ok"
+            if evidence_budget_violation:
+                truncation_reasons.append(f"evidence_budget_exceeded:{evidence_tokens}>{evidence_token_budget}")
+            eval_status = "evidence_budget_exceeded" if evidence_budget_violation else "ok"
             generate_ms = 0.0
 
-            if task_mode != "retrieve_only":
+            if task_mode != "retrieve_only" and eval_status == "ok":
                 sys_p, usr_p = _build_reader_prompt(case, ctx_info["context"], task_mode=task_mode)
-                call_port = llm_cli.pin_port() if (backend == "vllm" and hasattr(llm_cli, "pin_port")) else None
 
-                # 1. Inspect real server max_model_len on the EXACT pinned port
+                # 1. Mandatory exact-model server max_model_len verification on pinned port!
                 if backend == "vllm" and hasattr(llm_cli, "get_model_max_len"):
-                    server_max_model_len = llm_cli.get_model_max_len(port=call_port)
-                    if server_max_model_len is not None:
+                    queried_max = llm_cli.get_model_max_len(port=call_port)
+                    if queried_max is not None:
+                        server_max_model_len = queried_max
+                    if server_max_model_len is None:
+                        input_truncation_violation = True
+                        truncation_reasons.append("server_max_model_len_unavailable")
+                        eval_status = "server_metadata_missing"
+                        if strict_token_check:
+                            raise RuntimeError(
+                                f"STRICT TOKEN CHECK FAILED ({arm} | {case_id}): "
+                                f"/v1/models did not return max_model_len for model={cfg.vllm_model!r} on port {call_port}"
+                            )
+                    else:
                         effective_window = min(context_window, server_max_model_len)
 
                 # 2. Exact /tokenize precheck on the SAME pinned port
-                if backend == "vllm" and hasattr(llm_cli, "count_tokens"):
+                if eval_status == "ok" and backend == "vllm" and hasattr(llm_cli, "count_tokens"):
                     tokenized_precheck = llm_cli.count_tokens(usr_p, system=sys_p, port=call_port, strict=False)
                     if tokenized_precheck is None or tokenized_precheck <= 0:
                         input_truncation_violation = True
@@ -787,7 +1072,7 @@ def run_benchmark_suite(
                         eval_status = "token_check_failed"
                         if strict_token_check:
                             raise RuntimeError(
-                                f"STRICT TOKEN CHECK FAILED ({arm} | {case_id}): /tokenize unavailable or returned invalid count on port {call_port}"
+                                f"STRICT TOKEN CHECK FAILED ({arm} | {case_id}): /tokenize unavailable on port {call_port}"
                             )
                     elif tokenized_precheck + max_gen_tokens > effective_window:
                         input_truncation_violation = True
@@ -801,8 +1086,8 @@ def run_benchmark_suite(
                                 f"precheck={tokenized_precheck} + max_gen={max_gen_tokens} > effective_window={effective_window}"
                             )
 
-                # 3. Run generation on the EXACT same pinned port (unless precheck already aborted)
-                if eval_status != "input_over_window":
+                # 3. Run generation on the EXACT same pinned port (only when precheck & metadata passed!)
+                if eval_status == "ok":
                     t_g0 = time.perf_counter()
                     if backend == "offline":
                         answer_text, finish_reason, usage = _run_offline_reader(case, ctx_info["context"], task_mode=task_mode)
@@ -837,20 +1122,19 @@ def run_benchmark_suite(
                         prompt_tokens = int(usage_pt or _approx_tokens(sys_p + usr_p))
                         completion_tokens = int(usage_ct or _approx_tokens(answer_text))
 
-                    # 4. Precheck vs Generation usage consistency check (catches 200 -> 90 silent truncation!)
+                    # 4. ZERO-TOLERANCE precheck vs generation usage match (catches even 200 -> 195!)
                     if tokenized_precheck is not None and prompt_tokens > 0:
-                        tol_drop = max(8, int(0.02 * tokenized_precheck))
-                        tol_abs = max(16, int(0.05 * tokenized_precheck))
-                        if (prompt_tokens < tokenized_precheck - tol_drop) or (abs(prompt_tokens - tokenized_precheck) > tol_abs):
+                        expected_usage_pt = tokenized_precheck + allowed_token_bias
+                        if prompt_tokens != expected_usage_pt:
                             input_truncation_violation = True
                             truncation_reasons.append(
-                                f"prompt_token_mismatch:precheck={tokenized_precheck},usage={prompt_tokens}"
+                                f"prompt_token_mismatch:precheck={tokenized_precheck},usage={prompt_tokens},bias={allowed_token_bias}"
                             )
                             eval_status = "input_truncated_mismatch"
                             if strict_token_check:
                                 raise ValueError(
-                                    f"SILENT SERVER TRUNCATION DETECTED ({arm} | {case_id}): "
-                                    f"precheck={tokenized_precheck} vs usage.prompt_tokens={prompt_tokens}"
+                                    f"PROMPT TOKEN COUNT MISMATCH ({arm} | {case_id}): "
+                                    f"precheck={tokenized_precheck} (bias={allowed_token_bias}) != usage.prompt_tokens={prompt_tokens}"
                                 )
 
                     # 5. Effective window check on reported prompt_tokens
@@ -881,15 +1165,11 @@ def run_benchmark_suite(
                         if pred_choice is None:
                             eval_status = "invalid_mcq_format"
 
-            # Deterministic MCQ grading (respecting strict invalidation policy)
             is_correct: bool | None = None
             gold_letter: str | None = None
             if task_mode == "mcq" and gold_map and case_id in gold_map:
                 gold_letter = str(gold_map[case_id]["gold_letter"]).strip().upper()
-                if eval_status == "ok":
-                    is_correct = (pred_choice == gold_letter)
-                else:
-                    is_correct = False
+                is_correct = (pred_choice == gold_letter) if eval_status == "ok" else False
 
             per_arm_rows[arm].append(
                 {
@@ -897,6 +1177,8 @@ def run_benchmark_suite(
                     "arm": arm,
                     "selected_source_ids": ctx_info["selected_source_ids"],
                     "context_chars": ctx_info["context_chars"],
+                    "evidence_tokens": evidence_tokens,
+                    "evidence_budget_violation": evidence_budget_violation,
                     "expansion_ops": expansion_ops,
                     "write_ms": arm_write_ms,
                     "retrieve_ms": retrieve_ms,
@@ -909,7 +1191,7 @@ def run_benchmark_suite(
                     "finish_reason": finish_reason,
                     "input_truncation_violation": input_truncation_violation,
                     "output_length_truncated": output_length_truncated,
-                    "truncation_violation": input_truncation_violation,  # backward-compatible alias for input truncation
+                    "truncation_violation": input_truncation_violation,
                     "truncation_reasons": truncation_reasons,
                     "eval_status": eval_status,
                     "answer": answer_text,
@@ -923,12 +1205,25 @@ def run_benchmark_suite(
         if "3b_group" in seeds_by_arm and "arm_4_graph" in seeds_by_arm:
             same_seeds_checks[case_id] = (seeds_by_arm["3b_group"] == seeds_by_arm["arm_4_graph"])
 
-    # Official PAL-Bench Blinded G-Score Judge (2-requirement 0/0.5/1 -> 0/25/50/75/100; explicit failure tracking!)
+    # PERSIST PER-ARM PREDICTIONS IMMEDIATELY BEFORE RUNNING JUDGE (so Judge transport errors NEVER lose predictions!)
+    for arm, rows in per_arm_rows.items():
+        (out_dir / f"predictions_{arm}.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else ""),
+            encoding="utf-8",
+        )
+
+    # PAL-Bench Official G-Score Judge (respects `eval_status`, resilient to transport errors, incremental save!)
     blind_judge_summary: dict[str, dict[str, Any]] = {}
+    judge_prompt_sha256 = hashlib.sha256(
+        (PAL_OFFICIAL_SINGLE_JUDGE_SYSTEM if pal_judge_protocol == "official_single" else PAL_BLIND_MULTI_ARM_JUDGE_SYSTEM).encode("utf-8")
+    ).hexdigest()
+
     if run_blind_judge and task_mode in ("pal_rr", "open_qa") and gold_map and judge_cli is not None:
         blind_records: list[dict[str, Any]] = []
         valid_scores: dict[str, list[float]] = {a: [] for a in arms}
         judge_failures: dict[str, int] = {a: 0 for a in arms}
+        judge_skipped_invalid: dict[str, int] = {a: 0 for a in arms}
+        judge_scores_path = out_dir / "blind_judge_scores.json"
 
         for c_idx, case in enumerate(cases):
             cid = str(case.get("case_id", f"case_{c_idx:04d}"))
@@ -943,63 +1238,122 @@ def run_benchmark_suite(
             rng.shuffle(shuffled_arms)
             sys_map = {f"System_{chr(65 + k)}": a for k, a in enumerate(shuffled_arms)}
 
-            blocks = [f"### {label}\n{per_arm_rows[arm_name][c_idx]['answer']}" for label, arm_name in sys_map.items()]
-            j_prompt = (
-                f"User Query: {case['query']}\n"
-                f"Ground-Truth Requirement 1 (req_1): {req_1}\n"
-                f"Ground-Truth Requirement 2 (req_2): {req_2}\n\n"
-                + "\n\n".join(blocks)
-            )
-            j_txt, _ = judge_cli.generate(
-                j_prompt,
-                system=PAL_OFFICIAL_GSCORE_JUDGE_SYSTEM,
-                temperature=0.0,
-                max_tokens=800,
-                json_mode=True,
-            )
-            j_obj = extract_json_object(j_txt)
             unblinded: dict[str, Any] = {}
+            eligible_labels: list[tuple[str, str]] = []
             for label, arm_name in sys_map.items():
-                entry = j_obj.get(label) if isinstance(j_obj, dict) else None
-                sc, j_status = _parse_pal_judge_entry(entry)
-                if sc is None:
-                    judge_failures[arm_name] += 1
-                    unblinded[arm_name] = {"label": label, "score": None, "judge_status": j_status}
-                else:
-                    valid_scores[arm_name].append(sc)
+                row = per_arm_rows[arm_name][c_idx]
+                if row["eval_status"] != "ok":
+                    # CRITICAL: NEVER send invalidated/truncated/failed outputs to Judge!
+                    judge_skipped_invalid[arm_name] += 1
                     unblinded[arm_name] = {
                         "label": label,
-                        "req_1": entry["req_1"],
-                        "req_2": entry["req_2"],
-                        "score": sc,
-                        "judge_status": "ok",
-                        "reason": entry.get("reason", ""),
+                        "score": None,
+                        "judge_status": f"skipped_{row['eval_status']}",
                     }
-            blind_records.append({"case_id": cid, "mapping": sys_map, "scores": unblinded})
+                else:
+                    eligible_labels.append((label, arm_name))
 
-        (out_dir / "blind_judge_scores.json").write_text(
-            json.dumps(blind_records, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+            if pal_judge_protocol == "official_single":
+                for label, arm_name in eligible_labels:
+                    ans = per_arm_rows[arm_name][c_idx]["answer"]
+                    j_prompt = (
+                        f"User Query: {case['query']}\n"
+                        f"Ground-Truth Requirement 1 (req_1): {req_1}\n"
+                        f"Ground-Truth Requirement 2 (req_2): {req_2}\n\n"
+                        f"### Assistant Restated Requirements ({label})\n{ans}"
+                    )
+                    try:
+                        j_txt, _ = judge_cli.generate(
+                            j_prompt,
+                            system=PAL_OFFICIAL_SINGLE_JUDGE_SYSTEM,
+                            temperature=0.0,
+                            max_tokens=400,
+                            json_mode=True,
+                        )
+                        j_obj = extract_json_object(j_txt)
+                        sc, j_status = _parse_pal_judge_entry(j_obj)
+                    except Exception as exc:
+                        j_obj = None
+                        sc, j_status = None, f"transport_error:{type(exc).__name__}:{exc}"
+
+                    if sc is None:
+                        judge_failures[arm_name] += 1
+                        unblinded[arm_name] = {"label": label, "score": None, "judge_status": j_status}
+                    else:
+                        valid_scores[arm_name].append(sc)
+                        unblinded[arm_name] = {
+                            "label": label,
+                            "req_1": j_obj["req_1"],  # type: ignore[index]
+                            "req_2": j_obj["req_2"],  # type: ignore[index]
+                            "score": sc,
+                            "judge_status": "ok",
+                            "reason": j_obj.get("reason", ""),  # type: ignore[union-attr]
+                        }
+            elif eligible_labels:
+                blocks = [f"### {label}\n{per_arm_rows[arm_name][c_idx]['answer']}" for label, arm_name in eligible_labels]
+                j_prompt = (
+                    f"User Query: {case['query']}\n"
+                    f"Ground-Truth Requirement 1 (req_1): {req_1}\n"
+                    f"Ground-Truth Requirement 2 (req_2): {req_2}\n\n"
+                    + "\n\n".join(blocks)
+                )
+                try:
+                    j_txt, _ = judge_cli.generate(
+                        j_prompt,
+                        system=PAL_BLIND_MULTI_ARM_JUDGE_SYSTEM,
+                        temperature=0.0,
+                        max_tokens=800,
+                        json_mode=True,
+                    )
+                    j_obj = extract_json_object(j_txt)
+                    transport_err = None
+                except Exception as exc:
+                    j_obj = None
+                    transport_err = f"transport_error:{type(exc).__name__}:{exc}"
+
+                for label, arm_name in eligible_labels:
+                    if transport_err is not None:
+                        judge_failures[arm_name] += 1
+                        unblinded[arm_name] = {"label": label, "score": None, "judge_status": transport_err}
+                        continue
+                    entry = j_obj.get(label) if isinstance(j_obj, dict) else None
+                    sc, j_status = _parse_pal_judge_entry(entry)
+                    if sc is None:
+                        judge_failures[arm_name] += 1
+                        unblinded[arm_name] = {"label": label, "score": None, "judge_status": j_status}
+                    else:
+                        valid_scores[arm_name].append(sc)
+                        unblinded[arm_name] = {
+                            "label": label,
+                            "req_1": entry["req_1"],
+                            "req_2": entry["req_2"],
+                            "score": sc,
+                            "judge_status": "ok",
+                            "reason": entry.get("reason", ""),
+                        }
+
+            blind_records.append({"case_id": cid, "protocol": pal_judge_protocol, "mapping": sys_map, "scores": unblinded})
+            # Persist incrementally after every case so partial scores survive crashes!
+            judge_scores_path.write_text(json.dumps(blind_records, ensure_ascii=False, indent=2), encoding="utf-8")
+
         n_total = len(cases)
         for a in arms:
             vs = valid_scores[a]
             blind_judge_summary[a] = {
+                "protocol": pal_judge_protocol,
+                "judge_prompt_sha256": judge_prompt_sha256,
                 "valid_graded_mean": round(sum(vs) / len(vs), 2) if vs else None,
                 "strict_zero_imputed_mean": round(sum(vs) / n_total, 2) if n_total else None,
                 "judge_valid_count": len(vs),
+                "judge_skipped_invalid": judge_skipped_invalid[a],
                 "judge_failures": judge_failures[a],
                 "frozen_denominator": n_total,
             }
 
-    # Aggregate summary metrics per arm + write per-arm prediction JSONL files
+    # Aggregate summary metrics per arm
     arm_summaries: dict[str, Any] = {}
     all_same_seeds = bool(same_seeds_checks) and all(same_seeds_checks.values())
     for arm, rows in per_arm_rows.items():
-        pred_file = out_dir / f"predictions_{arm}.jsonl"
-        pred_file.write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + ("\n" if rows else ""),
-            encoding="utf-8",
-        )
         n_total = len(rows)
         graded = [r for r in rows if r["is_correct"] is not None]
         correct_n = sum(1 for r in graded if r["is_correct"])
@@ -1007,6 +1361,8 @@ def run_benchmark_suite(
         invalid_mcq = sum(1 for r in rows if task_mode == "mcq" and r["eval_status"] == "invalid_mcq_format")
         in_trunc_n = sum(1 for r in rows if r["input_truncation_violation"])
         out_trunc_n = sum(1 for r in rows if r["output_length_truncated"])
+        ev_viol_n = sum(1 for r in rows if r["evidence_budget_violation"])
+        ev_toks = [r["evidence_tokens"] for r in rows if r["evidence_tokens"] is not None]
         ret_ms_list = [r["retrieve_ms"] for r in rows]
         gen_ms_list = [r["generate_ms"] for r in rows]
         ptok_list = [r["prompt_tokens"] for r in rows]
@@ -1031,10 +1387,12 @@ def run_benchmark_suite(
             "blind_judge": blind_judge_summary.get(arm),
             "mean_prompt_tokens": round(sum(ptok_list) / len(ptok_list), 1) if ptok_list else 0.0,
             "p95_prompt_tokens": _percentile([float(x) for x in ptok_list], 95),
+            "max_evidence_tokens": max(ev_toks) if ev_toks else None,
+            "evidence_budget_violations": ev_viol_n,
             "input_truncation_violations": in_trunc_n,
             "output_length_truncations": out_trunc_n,
             "truncation_violations": in_trunc_n,
-            "token_verification_passed": (in_trunc_n == 0),
+            "token_verification_passed": (in_trunc_n == 0 and ev_viol_n == 0),
             "mean_expansion_ops": round(sum(ops_list) / len(ops_list), 2) if ops_list else 0.0,
             "retrieve_ms_p50": _percentile(ret_ms_list, 50),
             "retrieve_ms_p95": _percentile(ret_ms_list, 95),
@@ -1046,13 +1404,15 @@ def run_benchmark_suite(
         }
 
     summary = {
-        "version": "du-dhg-v3.3",
+        "version": "du-dhg-v3.4",
         "benchmark": benchmark,
         "split": split,
         "backend": backend,
         "task_mode": task_mode,
+        "pal_judge_protocol": pal_judge_protocol if run_blind_judge else None,
         "disable_bridge": disable_bridge,
         "context_window": context_window,
+        "allowed_token_bias": allowed_token_bias,
         "max_context_chars": cfg.max_context_chars,
         "evidence_token_budget": evidence_token_budget,
         "output_truncation_policy": output_truncation_policy,
@@ -1066,17 +1426,19 @@ def run_benchmark_suite(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run end-to-end Gate 0 / Gate 2 DU-DHG v3.3 benchmark.")
+    parser = argparse.ArgumentParser(description="Run end-to-end Gate 0 / Gate 2 DU-DHG v3.4 benchmark.")
     parser.add_argument("--input", type=Path, required=True, help="Input JSON or JSONL visible cases.")
     parser.add_argument("--gold", type=Path, default=None, help="Optional separate gold JSON mapping case_id -> label.")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory to write predictions and summary.")
     parser.add_argument("--bank-cache-dir", type=Path, default=None, help="Optional content-addressed bank cache dir.")
     parser.add_argument("--quarantine-manifest", type=Path, default=None, help="JSON manifest of quarantined dev/exposed IDs.")
-    parser.add_argument("--allowed-manifest", type=Path, default=None, help="Frozen allowlist JSON of permitted holdout case IDs.")
+    parser.add_argument("--allowed-manifest", type=Path, default=None, help="Frozen allowlist JSON of permitted holdout case IDs (+ optional snapshot hashes).")
+    parser.add_argument("--expected-case-count", type=int, default=None, help="Optional strict expected case count (e.g. 60).")
     parser.add_argument("--backend", choices=("vllm", "api", "offline"), default="vllm")
     parser.add_argument("--judge-backend", choices=("same", "vllm", "api"), default="same")
     parser.add_argument("--judge-model", type=str, default=None, help="Optional dedicated Judge model ID.")
-    parser.add_argument("--judge-base-url", type=str, default=None, help="Optional dedicated Judge OpenAI base URL.")
+    parser.add_argument("--judge-base-url", type=str, default=None, help="Dedicated Judge URL (http://host:port for vLLM or OpenAI base URL).")
+    parser.add_argument("--pal-judge-protocol", choices=("official_single", "blind_multi_arm"), default="official_single")
     parser.add_argument("--benchmark", choices=("pal", "persona", "locomo_plus", "unified"), default="unified")
     parser.add_argument("--split", choices=("dev", "holdout"), default="dev")
     parser.add_argument("--task-mode", choices=("mcq", "pal_rr", "open_qa", "retrieve_only"), default="mcq")
@@ -1088,30 +1450,28 @@ def main() -> None:
     )
     parser.add_argument("--disable-bridge", action="store_true", help="Ablate Mode-A pre-write bridging.")
     parser.add_argument("--log-writer-traces", action="store_true", help="Export writer traces for Hook 1 distillation.")
-    parser.add_argument("--allow-diagnostic-overrides", action="store_true", help="Allow structured_override/external query_scope in synthetic diagnostics.")
+    parser.add_argument("--allow-diagnostic-overrides", action="store_true", help="Allow structured_override/external query_scope in dev diagnostics ONLY.")
     parser.add_argument("--max-context-chars", type=int, default=12000)
     parser.add_argument("--evidence-token-budget", type=int, default=None, help="Real online evidence token budget (e.g. 1500, 3000, 6000).")
     parser.add_argument("--context-window", type=int, default=32768)
+    parser.add_argument("--frozen-server-max-len", type=int, default=None, help="Optional frozen deployment max_model_len metadata when /v1/models is restricted.")
+    parser.add_argument("--allowed-token-bias", type=int, default=0, help="Explicit documented constant offset between /tokenize and usage.prompt_tokens (default 0 = exact match).")
     parser.add_argument("--max-gen-tokens", type=int, default=512)
-    parser.add_argument("--strict-token-check", action="store_true", help="Fail closed on /tokenize failure, missing usage, mismatch, or overflow.")
+    parser.add_argument("--strict-token-check", action="store_true", help="Fail closed on missing max_len, /tokenize failure, missing usage, ANY count mismatch, or overflow.")
     parser.add_argument("--output-truncation-policy", choices=("fail", "invalidate", "keep"), default="invalidate")
-    parser.add_argument("--run-blind-judge", action="store_true", help="Run official blinded temp=0 judge on pal_rr/open_qa arms.")
+    parser.add_argument("--run-blind-judge", action="store_true", help="Run PAL G-Score judge on pal_rr/open_qa arms.")
     args = parser.parse_args()
 
     cases = _load_cases(args.input)
     gold_map = json.loads(args.gold.read_text(encoding="utf-8")) if args.gold and args.gold.exists() else None
-    allowed_ids = _load_allowed_ids(args.allowed_manifest) if args.allowed_manifest else None
+    allowed_ids, allowed_snaps = _load_allowed_manifest(args.allowed_manifest) if args.allowed_manifest else (None, None)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
 
-    judge_override = None
-    if args.judge_backend != "same":
-        j_cfg = DUDHGConfig()
-        if args.judge_model:
-            j_cfg.api_model = args.judge_model
-            j_cfg.vllm_model = args.judge_model
-        if args.judge_base_url:
-            j_cfg.api_base_url = args.judge_base_url
-        judge_override = VLLMClient(j_cfg) if args.judge_backend == "vllm" else OpenAIChatClient(j_cfg)
+    judge_override = (
+        _build_judge_client(args.judge_backend, args.judge_model, args.judge_base_url)
+        if args.judge_backend != "same"
+        else None
+    )
 
     summary = run_benchmark_suite(
         cases,
@@ -1128,13 +1488,18 @@ def main() -> None:
         max_context_chars=args.max_context_chars,
         evidence_token_budget=args.evidence_token_budget,
         context_window=args.context_window,
+        frozen_server_max_len=args.frozen_server_max_len,
+        allowed_token_bias=args.allowed_token_bias,
         max_gen_tokens=args.max_gen_tokens,
         strict_token_check=args.strict_token_check,
         output_truncation_policy=args.output_truncation_policy,
         run_blind_judge=args.run_blind_judge,
+        pal_judge_protocol=args.pal_judge_protocol,
         allow_diagnostic_overrides=args.allow_diagnostic_overrides,
         quarantine_manifest_path=args.quarantine_manifest,
         allowed_manifest_ids=allowed_ids,
+        allowed_snapshot_hashes=allowed_snaps,
+        expected_case_count=args.expected_case_count,
         judge_client_override=judge_override,
     )
     print(json.dumps(summary["arms"], ensure_ascii=False, indent=2))

@@ -202,23 +202,68 @@ class DecisionBriefingAssembler:
         history_header = "=== Retrieved Evidence History ===\n"
         packed_blocks: list[str] = []
         packed_sids: list[str] = []
+        evidence_budget_exceeded = False
 
         if self.cfg.max_context_tokens is not None and token_count_fn is not None:
-            # Real token-budget packing (e.g., 1.5K / 3K / 6K operating points) on clean block boundaries,
-            # always reserving full space for tail Decision Briefing + Adjudication Protocol FIRST!
+            # Real token-budget packing (e.g., 1.5K / 3K / 6K operating points) verifying the
+            # COMPLETE CONCATENATED STRING (`history + tail`) against `tok_budget`—never summing
+            # disjoint segment counts or leaving unverified over-budget tail sections!
             tok_budget = self.cfg.max_context_tokens
-            base_tail_tokens = token_count_fn("\n\n".join([history_header] + tail_parts))
-            rem_tok_budget = max(0, tok_budget - base_tail_tokens)
-            used_toks = 0
+            active_tail = list(tail_parts)
+
+            def _render_candidate(blocks_list: list[str], tail_list: list[str]) -> str:
+                h_str = (
+                    history_header + "\n\n---\n\n".join(blocks_list)
+                    if blocks_list
+                    else history_header + "(No active historical evidence retrieved.)"
+                )
+                return "\n\n".join([h_str] + tail_list)
+
+            # If tail alone exceeds `tok_budget`, progressively drop boilerplate / compress tail
+            if token_count_fn(_render_candidate([], active_tail)) > tok_budget:
+                # 1. Drop reader adjudication boilerplate first if needed
+                if include_reader_rule and len(active_tail) > 1:
+                    active_tail = active_tail[:-1]
+                # 2. If still over budget, trim briefing lines cleanly from lowest priority upward
+                if active_tail and token_count_fn(_render_candidate([], active_tail)) > tok_budget:
+                    raw_tail = "\n\n".join(active_tail)
+                    hi = len(raw_tail)
+                    lo = 0
+                    best_tail = ""
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        cand_t = [raw_tail[:mid]] if mid > 0 else []
+                        if token_count_fn(_render_candidate([], cand_t)) <= tok_budget:
+                            best_tail = raw_tail[:mid]
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+                    active_tail = [best_tail] if best_tail else []
+
+            # Pack history blocks verifying exact merged string token count!
             for b in selected_blocks:
-                b_txt = b["text"]
-                b_toks = token_count_fn(b_txt)
-                if used_toks + b_toks <= rem_tok_budget:
-                    packed_blocks.append(b_txt)
+                cand_blocks = packed_blocks + [b["text"]]
+                if token_count_fn(_render_candidate(cand_blocks, active_tail)) <= tok_budget:
+                    packed_blocks.append(b["text"])
                     packed_sids.append(b["source_id"])
-                    used_toks += b_toks
                 else:
                     break
+
+            full_context = _render_candidate(packed_blocks, active_tail)
+            # Final hard check: if even minimal header alone exceeds tiny budget, trim cleanly to budget
+            if token_count_fn(full_context) > tok_budget:
+                hi = len(full_context)
+                lo = 0
+                best_ctx = ""
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    if token_count_fn(full_context[:mid]) <= tok_budget:
+                        best_ctx = full_context[:mid]
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                full_context = best_ctx
+                evidence_budget_exceeded = (token_count_fn(full_context) > tok_budget) or (not full_context)
         else:
             history_budget = max(0, self.cfg.max_context_chars - len(tail_str) - len(history_header) - 4)
             used_hist = 0
@@ -236,24 +281,25 @@ class DecisionBriefingAssembler:
                         packed_sids.append(b["source_id"])
                         used_hist += sep + len(packed_blocks[-1])
                     break
+            history_str = (
+                history_header + "\n\n---\n\n".join(packed_blocks)
+                if packed_blocks
+                else history_header + "(No active historical evidence retrieved.)"
+            )
+            full_context = "\n\n".join([history_str] + tail_parts)
 
-        history_str = (
-            history_header + "\n\n---\n\n".join(packed_blocks)
-            if packed_blocks
-            else history_header + "(No active historical evidence retrieved.)"
-        )
-
-        parts = [history_str] + tail_parts
-        full_context = "\n\n".join(parts)
+        evidence_tokens = token_count_fn(full_context) if token_count_fn is not None else None
         return {
             "arm": retrieval.arm,
             "context": full_context,
             "briefing": briefing_str,
-            "selected_source_ids": packed_sids or [b["source_id"] for b in selected_blocks],
+            "selected_source_ids": packed_sids,
             "needs_clarification": adj.needs_clarification,
             "active_hard_ids": [n.node_id for n in adj.active_hard],
             "active_soft_ids": [n.node_id for n in adj.active_soft],
             "conflict_pairs": [(u.node_id, v.node_id) for u, v, _ in adj.clarify_conflicts],
             "branch_ids": [n.node_id for n in adj.conditional_branches],
             "context_chars": len(full_context),
+            "evidence_tokens": evidence_tokens,
+            "evidence_budget_exceeded": evidence_budget_exceeded,
         }

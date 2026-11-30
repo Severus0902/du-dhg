@@ -1,22 +1,21 @@
-"""Strict Evaluation Split Quarantine, Complete Dual-Cutoff PAL Loader, & Upstream SHA-256 Verification.
+"""Strict Evaluation Split Quarantine, Exact Datetime Dual-Cutoff PAL Loader, & Upstream SHA-256 Verification.
 
-Resolves ALL Codex Round-2 Gate 0 Data/Isolation Blockers (DU-DHG v3.3):
-  1. Unbypassable Identity & Quarantine Guard (`assert_split_clean`):
-       - Normalizes integer/unpadded/padded PAL user IDs (`0`, `2`, `"2"`, `"0002"` -> `"0002"`).
-       - Cross-checks BOTH `user_id` AND `case_id` (supporting canonical `pal/0002/0002_sample32/topic-1`
-         and legacy `0002_sample32/topic-1`), failing loud on ANY contradiction or missing ID.
-       - Cross-checks BOTH `row_idx` AND `case_id` (plus optional `persona_id` quarantine) for PersonaMem-v2.
-       - Refuses `--benchmark unified` in `split="holdout"` unless an explicit frozen allowlist is supplied.
-       - Supports external `--quarantine-manifest` JSON AND frozen `--allowed-manifest` allowlist.
-  2. Complete PAL History Prefix Including Prior Finished `query` Sessions (`build_pal_cases_from_raw`):
-       - Includes ALL prior sessions (`history` + earlier finished `query` sessions with `dialogue_timestamp < cutoff`),
-         fixing the 40/60 dev / 441/630 candidate topic prefix omission!
-       - Preserves real log timestamps, validates chronological consistency, strictly excludes current
-         target session dialogue, and supports both `strict` (`< cutoff`) and `inclusive` (`<= cutoff`) modes.
-       - Emits both canonical `case_id` and `legacy_case_id` (`{sample_id}/{topic}`) + `snapshot_sha256`.
-  3. Frozen Expected SHA-256 Verification (`verify_personamem_upstream_row`):
-       - Compares downloaded bytes against frozen expected SHA-256 checksums for `benchmark.csv` and
-         Row #2368 `chat_history_32k`, checks exact canonical local history & gold match, and fixes `all([])`.
+Resolves ALL Codex Round-3 Gate 0 Data/Isolation Blockers (DU-DHG v3.4):
+  1. Exact Datetime Comparison (`parse_pal_timestamp`):
+       Parses both `YYYY-MM-DD HH:MM` (e.g., `2024-12-28 18:00`) and `YYYY-MM-DD HH:MM:SS`
+       (e.g., `2024-12-28 18:00:00`) into canonical `datetime` objects so identical instants
+       are NEVER misordered by ASCII string comparison (`strict` strictly excludes equal-time logs;
+       `inclusive` includes equal-time logs while strictly excluding current dialogue!).
+  2. Unbypassable Identity, Alias, & Allowlist Quarantine (`extract_verified_pal_identity`, `assert_split_clean`):
+       - Cross-checks FULL `(user_id, sample_id, topic)` between canonical `case_id` and `legacy_case_id`
+         (blocks borrowing another allowed `legacy_case_id` under the same `user_id`!).
+       - Even when `--benchmark unified` is supplied with `--allowed-manifest`, infers the true
+         benchmark per case and ALWAYS runs PAL/Persona permanent quarantine BEFORE allowlist checks
+         (adding `pal/0002/...` to an allowlist can NEVER bypass permanent quarantine!).
+  3. Shared Canonical Snapshot Hash (`compute_units_snapshot_sha256`):
+       Single deterministic SHA-256 definition shared by PAL loader and runner integrity verification.
+  4. Frozen Expected SHA-256 Verification (`verify_personamem_upstream_row`):
+       Compares downloaded bytes against frozen expected SHA-256 digests and exact local history/gold.
 """
 from __future__ import annotations
 
@@ -26,18 +25,18 @@ import io
 import json
 import re
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 # Permanently quarantined IDs exposed during v3.0-v3.1 pilot development:
-# NEVER permitted in any holdout split!
+# NEVER permitted in any holdout split—even if listed in an external allowlist!
 PAL_EXPOSED_DEV_USERS: tuple[str, ...] = ("0000", "0001", "0002", "0003", "0004", "0005")
 PERSONA_EXPOSED_PILOT_ROWS: tuple[int, ...] = (1538, 2450, 1094, 627, 2368, 3153)
 
 HF_PERSONAMEM_REV = "ed956dea41521fc4499acbc63f966e0fd3c053ba"
 HF_PERSONAMEM_BASE = f"https://huggingface.co/datasets/bowen-upenn/PersonaMem-v2/resolve/{HF_PERSONAMEM_REV}"
 
-# Frozen expected upstream SHA-256 digests recorded at pinned revision ed956dea41521fc4499acbc63f966e0fd3c053ba
 FROZEN_PERSONAMEM_CSV_SHA256 = "95f2a8a324aab7baf2af937feae12731369e2abf7cad5ab3e170594cb25a3e52"
 FROZEN_PERSONAMEM_ROW2368_HIST_SHA256 = "649a9a77782c5899577f6f33a299c9ed5b12f17398b838f9536b18d432618471"
 
@@ -45,6 +44,41 @@ FROZEN_PERSONAMEM_ROW2368_HIST_SHA256 = "649a9a77782c5899577f6f33a299c9ed5b12f17
 def _turn_sort_key(k: str) -> int:
     m = re.search(r"(\d+)", k)
     return int(m.group(1)) if m else 0
+
+
+def parse_pal_timestamp(ts: Any) -> datetime:
+    """Parse PAL timestamps into exact naive `datetime` objects for lossless temporal comparisons.
+
+    Correctly equates `2024-12-28 18:00` with `2024-12-28 18:00:00` (fixing ASCII prefix drift!).
+    Raises `ValueError` on empty or malformed timestamps.
+    """
+    if ts is None or isinstance(ts, bool):
+        raise ValueError(f"Invalid empty/boolean PAL timestamp: {ts!r}")
+    s = str(ts).strip()
+    if not s:
+        raise ValueError("Empty PAL timestamp string")
+    # Normalize trailing Z and slashes
+    norm = s.replace("/", "-")
+    if norm.endswith("Z"):
+        norm = norm[:-1]
+    try:
+        dt = datetime.fromisoformat(norm)
+        return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(norm, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Unparseable PAL timestamp: {ts!r}")
+
+
+def compute_units_snapshot_sha256(units: list[dict[str, Any]]) -> str:
+    """Canonical SHA-256 hash over a case's visible history units (shared by loader & runner)."""
+    return hashlib.sha256(
+        json.dumps(units, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 def normalize_pal_user_id(raw: Any) -> str:
@@ -59,49 +93,89 @@ def normalize_pal_user_id(raw: Any) -> str:
     return s
 
 
-def extract_verified_pal_user_id(case: dict[str, Any]) -> str:
-    """Extract and cross-check PAL user ID across `user_id`, `case_id`, and `legacy_case_id`.
+def extract_verified_pal_identity(case: dict[str, Any]) -> dict[str, str]:
+    """Extract and strictly cross-check FULL PAL `(user_id, sample_id, topic, canonical_id, legacy_id)`.
 
-    Fails loud on missing OR contradictory IDs (prevents quarantine bypass!).
+    Fails loud on:
+      - missing identity;
+      - conflicting `user_id` across `user_id`, `case_id`, `legacy_case_id`;
+      - conflicting `(sample_id, topic)` between `case_id` and `legacy_case_id`!
     """
-    candidates: list[tuple[str, str]] = []
+    uid_sources: list[tuple[str, str]] = []
     if "user_id" in case and case["user_id"] is not None and str(case["user_id"]).strip() != "":
         uid = normalize_pal_user_id(case["user_id"])
         if uid:
-            candidates.append(("user_id", uid))
+            uid_sources.append(("user_id", uid))
 
     cid = str(case.get("case_id") or "").strip()
-    m_canon = re.match(r"^pal/([^/]+)/", cid)
-    if m_canon:
-        uid = normalize_pal_user_id(m_canon.group(1))
-        if uid:
-            candidates.append(("case_id", uid))
-    else:
-        m_legacy = re.match(r"^(\d+)_sample", cid)
-        if m_legacy:
-            candidates.append(("case_id", normalize_pal_user_id(m_legacy.group(1))))
-
     lcid = str(case.get("legacy_case_id") or "").strip()
-    m_leg2 = re.match(r"^(\d+)_sample", lcid)
-    if m_leg2:
-        candidates.append(("legacy_case_id", normalize_pal_user_id(m_leg2.group(1))))
 
-    if not candidates:
+    canon_sample_topic: tuple[str, str] | None = None
+    legacy_sample_topic: tuple[str, str] | None = None
+
+    m_canon = re.match(r"^pal/([^/]+)/([^/]+)/([^/]+)$", cid)
+    if m_canon:
+        uid_c = normalize_pal_user_id(m_canon.group(1))
+        if uid_c:
+            uid_sources.append(("case_id", uid_c))
+        canon_sample_topic = (m_canon.group(2), m_canon.group(3))
+        m_sp = re.match(r"^(\d+)_sample", m_canon.group(2))
+        if m_sp:
+            uid_sources.append(("case_id_sample_prefix", normalize_pal_user_id(m_sp.group(1))))
+    else:
+        m_canon_uid = re.match(r"^pal/([^/]+)/", cid)
+        if m_canon_uid:
+            uid_sources.append(("case_id", normalize_pal_user_id(m_canon_uid.group(1))))
+        else:
+            m_leg_cid = re.match(r"^((\d+)_sample[^/]*)/([^/]+)$", cid)
+            if m_leg_cid:
+                uid_sources.append(("case_id", normalize_pal_user_id(m_leg_cid.group(2))))
+                canon_sample_topic = (m_leg_cid.group(1), m_leg_cid.group(3))
+
+    if lcid:
+        m_leg = re.match(r"^([^/]+)/([^/]+)$", lcid)
+        if not m_leg:
+            raise ValueError(f"PAL MALFORMED legacy_case_id={lcid!r} on case={cid!r}")
+        legacy_sample_topic = (m_leg.group(1), m_leg.group(2))
+        m_lp = re.match(r"^(\d+)_sample", m_leg.group(1))
+        if m_lp:
+            uid_sources.append(("legacy_case_id", normalize_pal_user_id(m_lp.group(1))))
+
+    if not uid_sources:
         raise ValueError(f"PAL IDENTITY MISSING: cannot extract canonical user_id from case={cid!r}")
 
-    unique_uids = {u for _, u in candidates}
+    unique_uids = {u for _, u in uid_sources}
     if len(unique_uids) > 1:
+        raise ValueError(f"PAL IDENTITY CONTRADICTION on case={cid!r}: conflicting user IDs {uid_sources}")
+
+    if canon_sample_topic and legacy_sample_topic and canon_sample_topic != legacy_sample_topic:
         raise ValueError(
-            f"PAL IDENTITY CONTRADICTION on case={cid!r}: conflicting user IDs {candidates}"
+            f"PAL LEGACY_CASE_ID MISMATCH on case={cid!r}: "
+            f"case_id has {canon_sample_topic} vs legacy_case_id has {legacy_sample_topic}"
         )
-    return candidates[0][1]
+
+    uid = uid_sources[0][1]
+    st = canon_sample_topic or legacy_sample_topic
+    sample_id = st[0] if st else ""
+    topic_id = st[1] if st else ""
+    canonical_id = f"pal/{uid}/{sample_id}/{topic_id}" if (sample_id and topic_id) else cid
+    expected_legacy = f"{sample_id}/{topic_id}" if (sample_id and topic_id) else lcid
+
+    return {
+        "user_id": uid,
+        "sample_id": sample_id,
+        "topic_id": topic_id,
+        "canonical_id": canonical_id,
+        "legacy_id": expected_legacy,
+    }
+
+
+def extract_verified_pal_user_id(case: dict[str, Any]) -> str:
+    return extract_verified_pal_identity(case)["user_id"]
 
 
 def extract_verified_persona_row_idx(case: dict[str, Any]) -> int:
-    """Extract and cross-check PersonaMem-v2 `row_idx` across `row_idx` and `case_id`.
-
-    Fails loud on missing OR contradictory row indices!
-    """
+    """Extract and cross-check PersonaMem-v2 `row_idx` across `row_idx` and `case_id`."""
     found: list[tuple[str, int]] = []
     if "row_idx" in case and case["row_idx"] is not None and str(case["row_idx"]).strip() != "":
         raw_r = case["row_idx"]
@@ -123,6 +197,19 @@ def extract_verified_persona_row_idx(case: dict[str, Any]) -> int:
             f"PERSONA IDENTITY CONTRADICTION on case={cid!r}: conflicting row indices {found}"
         )
     return found[0][1]
+
+
+def _infer_case_benchmark(case: dict[str, Any], declared_benchmark: str) -> str:
+    """Detect actual benchmark from case structure even when `--benchmark unified` is passed."""
+    if declared_benchmark in ("pal", "persona", "locomo_plus"):
+        return declared_benchmark
+    cid = str(case.get("case_id") or "").strip().lower()
+    dom = str(case.get("domain") or "").strip().lower()
+    if cid.startswith("pal/") or re.match(r"^\d+_sample", cid) or dom == "pal" or "user_id" in case:
+        return "pal"
+    if cid.startswith("personamem") or dom == "persona" or "row_idx" in case:
+        return "persona"
+    return declared_benchmark
 
 
 def load_quarantine_manifest(path: Path) -> dict[str, set[str]]:
@@ -162,12 +249,12 @@ def assert_split_clean(
 ) -> None:
     """Fail-closed split isolation guard for holdout runs.
 
-    Blocks:
-      - `--benchmark unified` in `holdout` unless an explicit `allowed_manifest_ids` allowlist is given;
-      - Missing or contradictory user/row IDs;
-      - Integer/unpadded/padded quarantined PAL users (`0000`-`0005` + manifest/extra quarantine);
-      - Quarantined PersonaMem-v2 rows (`PERSONA_EXPOSED_PILOT_ROWS` + manifest/extra) or quarantined `persona_id`s;
-      - Any case whose canonical/legacy ID is absent from `allowed_manifest_ids` when an allowlist is supplied.
+    Unbypassable guarantees:
+      1. Refuses `--benchmark unified` without an explicit frozen `allowed_manifest_ids`.
+      2. Even WITH `allowed_manifest_ids`, infers each case's real benchmark (PAL / Persona)
+         and ALWAYS enforces permanent quarantine BEFORE checking allowlist membership!
+      3. Verifies FULL `(user_id, sample_id, topic)` agreement between `case_id` and `legacy_case_id`
+         so an unlisted case can NEVER piggyback on another allowed `legacy_case_id` under the same UID!
     """
     if split != "holdout":
         return
@@ -185,36 +272,38 @@ def assert_split_clean(
     }
     extra_norm = extra_quarantine_ids or set()
     banned_persona_ids = set(extra_quarantine_persona_ids or set()) | qm["persona_ids"]
+    banned_pal = (
+        {normalize_pal_user_id(u) for u in PAL_EXPOSED_DEV_USERS}
+        | {normalize_pal_user_id(u) for u in extra_norm if normalize_pal_user_id(u)}
+        | qm["pal_users"]
+    )
+    banned_persona_rows = (
+        set(PERSONA_EXPOSED_PILOT_ROWS)
+        | {int(str(x).strip()) for x in extra_norm if str(x).strip().isdigit()}
+        | {int(x) for x in qm["persona_rows"]}
+    )
 
     leaks: list[str] = []
     unlisted: list[str] = []
 
-    if benchmark == "pal":
-        banned_pal = (
-            {normalize_pal_user_id(u) for u in PAL_EXPOSED_DEV_USERS}
-            | {normalize_pal_user_id(u) for u in extra_norm if normalize_pal_user_id(u)}
-            | qm["pal_users"]
-        )
-        for c in cases:
-            uid = extract_verified_pal_user_id(c)
+    for c in cases:
+        eff_bench = _infer_case_benchmark(c, benchmark)
+        if eff_bench == "pal":
+            ident = extract_verified_pal_identity(c)
+            uid = ident["user_id"]
             if uid in banned_pal:
                 leaks.append(f"{c.get('case_id', uid)} (user_id={uid})")
             if allowed_manifest_ids is not None:
-                cid = str(c.get("case_id") or "")
-                lcid = str(c.get("legacy_case_id") or "")
-                if cid not in allowed_manifest_ids and lcid not in allowed_manifest_ids:
-                    unlisted.append(cid or lcid)
-
-    elif benchmark == "persona":
-        banned_rows = (
-            set(PERSONA_EXPOSED_PILOT_ROWS)
-            | {int(str(x).strip()) for x in extra_norm if str(x).strip().isdigit()}
-            | {int(x) for x in qm["persona_rows"]}
-        )
-        for c in cases:
+                # Only permit exact match on THIS verified case's canonical ID or exact matching legacy ID!
+                if (
+                    ident["canonical_id"] not in allowed_manifest_ids
+                    and (not ident["legacy_id"] or ident["legacy_id"] not in allowed_manifest_ids)
+                ):
+                    unlisted.append(ident["canonical_id"])
+        elif eff_bench == "persona":
             ridx = extract_verified_persona_row_idx(c)
             pid = str(c.get("persona_id") or "").strip()
-            if ridx in banned_rows:
+            if ridx in banned_persona_rows:
                 leaks.append(f"{c.get('case_id', ridx)} (row_idx={ridx})")
             if pid and pid in banned_persona_ids:
                 leaks.append(f"{c.get('case_id', ridx)} (persona_id={pid})")
@@ -222,9 +311,7 @@ def assert_split_clean(
                 cid = str(c.get("case_id") or "")
                 if cid not in allowed_manifest_ids:
                     unlisted.append(cid)
-
-    elif allowed_manifest_ids is not None:
-        for c in cases:
+        elif allowed_manifest_ids is not None:
             cid = str(c.get("case_id") or "")
             if cid not in allowed_manifest_ids:
                 unlisted.append(cid)
@@ -293,25 +380,23 @@ def build_pal_cases_from_raw(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Convert raw PAL-Set JSON into zero-leakage visible cases + separate gold labels.
 
-    Visibility Protocol (aligns with official PAL-Bench / Phase 0 Audit):
-      1. ALL prior finished sessions of user `uid` with `dialogue_timestamp < cutoff` are visible—
-         INCLUDING BOTH `u_obj["history"]` AND ALL earlier finished `u_obj["query"]` sessions!
-      2. For every prior finished session (`sess_ts < cutoff`), its logs (preserving each log's
-         real timestamp, filtered by `ts < cutoff` or `ts <= cutoff`) AND its clean user/assistant
-         dialogue (zero action/gold tags) are chronologically included.
-      3. For the CURRENT target query session `q_sess` (`dialogue_timestamp == cutoff`),
-         ONLY timestamp-gated logs are included (`strict`: `log_ts < cutoff`; `inclusive`: `log_ts <= cutoff`).
-         Current `q_sess` dialogue is STRICTLY EXCLUDED in all modes!
-      4. Emits both canonical `case_id` (`pal/{uid}/{sample_id}/{topic}`) and `legacy_case_id`
-         (`{sample_id}/{topic}`) plus `snapshot_sha256` over visible units.
+    Exact Datetime Visibility Protocol (v3.4):
+      1. ALL comparisons use `parse_pal_timestamp()` (`datetime` objects), NOT raw string comparison—
+         so `2024-12-28 18:00` equals `2024-12-28 18:00:00`!
+      2. ALL prior finished sessions (`history` + earlier `query` sessions with `sess_dt < cutoff_dt`)
+         are visible in chronological order (clean user/assistant dialogues + logs).
+      3. Current target query session `q_sess` includes ONLY cutoff-gated logs:
+           - `strict`: `log_dt < cutoff_dt` (strictly excludes equal-timestamp logs!)
+           - `inclusive`: `log_dt <= cutoff_dt` (includes equal-timestamp logs!)
+         Current target `q_sess` dialogue is STRICTLY EXCLUDED in all modes!
+      4. Emits canonical `case_id`, `legacy_case_id`, `prior_query_session_ids`, and `snapshot_sha256`.
     """
     if cutoff_mode not in ("strict", "inclusive"):
         raise ValueError(f"Unsupported cutoff_mode={cutoff_mode!r}; expected 'strict' or 'inclusive'")
 
-    def _log_allowed(ts: str, cutoff: str) -> bool:
-        if not ts:
-            raise ValueError(f"PAL log entry missing timestamp near cutoff={cutoff!r}")
-        return (ts < cutoff) if cutoff_mode == "strict" else (ts <= cutoff)
+    def _log_allowed(ts_raw: Any, cutoff_dt: datetime) -> bool:
+        log_dt = parse_pal_timestamp(ts_raw)
+        return (log_dt < cutoff_dt) if cutoff_mode == "strict" else (log_dt <= cutoff_dt)
 
     visible_cases: list[dict[str, Any]] = []
     gold_cases: dict[str, Any] = {}
@@ -325,47 +410,48 @@ def build_pal_cases_from_raw(
         hist_sessions = list(u_obj.get("history") or [])
         query_sessions = sorted(
             list(u_obj.get("query") or []),
-            key=lambda s: (str(s.get("dialogue_timestamp", "")), str(s.get("sample_id", ""))),
+            key=lambda s: (parse_pal_timestamp(s.get("dialogue_timestamp")), str(s.get("sample_id", ""))),
         )
 
         for q_idx, q_sess in enumerate(query_sessions):
-            cutoff = str(q_sess.get("dialogue_timestamp") or "").strip()
-            if not cutoff:
-                raise ValueError(f"PAL query session missing dialogue_timestamp: user={uid}, sample={q_sess.get('sample_id')}")
+            cutoff_str = str(q_sess.get("dialogue_timestamp") or "").strip()
+            cutoff_dt = parse_pal_timestamp(cutoff_str)
             q_sample_id = str(q_sess.get("sample_id") or f"{uid}_q{q_idx}")
 
-            # Collect ALL prior finished sessions: history + earlier query sessions strictly `< cutoff`
-            prior_sessions: list[tuple[str, dict[str, Any]]] = []
+            # Collect ALL prior finished sessions: history + earlier query sessions strictly `< cutoff_dt`
+            prior_sessions: list[tuple[str, datetime, dict[str, Any]]] = []
             seen_sids: set[str] = set()
             for hs in hist_sessions:
-                hts = str(hs.get("dialogue_timestamp") or "")
+                h_dt = parse_pal_timestamp(hs.get("dialogue_timestamp"))
                 hsid = str(hs.get("sample_id") or "")
-                if hts and hts < cutoff and hsid not in seen_sids:
+                if h_dt < cutoff_dt and hsid not in seen_sids:
                     seen_sids.add(hsid)
-                    prior_sessions.append(("history", hs))
+                    prior_sessions.append(("history", h_dt, hs))
 
             prior_query_ids: list[str] = []
             for prev_idx, pq in enumerate(query_sessions):
                 if prev_idx == q_idx:
                     continue
-                pts = str(pq.get("dialogue_timestamp") or "")
+                p_dt = parse_pal_timestamp(pq.get("dialogue_timestamp"))
                 psid = str(pq.get("sample_id") or "")
-                if pts and pts < cutoff and psid != q_sample_id and psid not in seen_sids:
+                if p_dt < cutoff_dt and psid != q_sample_id and psid not in seen_sids:
                     seen_sids.add(psid)
-                    prior_sessions.append(("prior_query", pq))
+                    prior_sessions.append(("prior_query", p_dt, pq))
                     prior_query_ids.append(psid)
 
-            prior_sessions.sort(key=lambda item: (str(item[1].get("dialogue_timestamp", "")), str(item[1].get("sample_id", ""))))
+            prior_sessions.sort(key=lambda item: (item[1], str(item[2].get("sample_id", ""))))
 
             units: list[dict[str, Any]] = []
             unit_idx = 0
-            for origin_kind, sess in prior_sessions:
+            for origin_kind, sess_dt, sess in prior_sessions:
                 sess_ts = str(sess.get("dialogue_timestamp") or "")
                 sid_prefix = str(sess.get("sample_id") or f"{uid}_s{unit_idx}")
 
-                # Logs of prior finished sessions (all strictly prior to target cutoff; preserve real timestamps!)
-                raw_logs = sorted(list(sess.get("logs") or []), key=lambda lg: str(lg.get("timestamp", "")))
-                logs = [lg for lg in raw_logs if _log_allowed(str(lg.get("timestamp") or ""), cutoff)]
+                raw_logs = sorted(
+                    list(sess.get("logs") or []),
+                    key=lambda lg: parse_pal_timestamp(lg.get("timestamp")),
+                )
+                logs = [lg for lg in raw_logs if _log_allowed(lg.get("timestamp"), cutoff_dt)]
                 if logs:
                     log_lines = [f"[{lg.get('timestamp', '')}] {lg.get('content', '')}" for lg in logs]
                     units.append(
@@ -395,9 +481,12 @@ def build_pal_cases_from_raw(
                     )
                     unit_idx += 1
 
-            # Current target session: ONLY cutoff-gated logs, NEVER current dialogue!
-            curr_raw_logs = sorted(list(q_sess.get("logs") or []), key=lambda lg: str(lg.get("timestamp", "")))
-            curr_logs = [lg for lg in curr_raw_logs if _log_allowed(str(lg.get("timestamp") or ""), cutoff)]
+            # Current target session: ONLY exact-datetime cutoff-gated logs, NEVER current dialogue!
+            curr_raw_logs = sorted(
+                list(q_sess.get("logs") or []),
+                key=lambda lg: parse_pal_timestamp(lg.get("timestamp")),
+            )
+            curr_logs = [lg for lg in curr_raw_logs if _log_allowed(lg.get("timestamp"), cutoff_dt)]
             if curr_logs:
                 units.append(
                     {
@@ -405,16 +494,14 @@ def build_pal_cases_from_raw(
                         "unit_type": "log",
                         "origin": "current_query_logs",
                         "session_id": q_sample_id,
-                        "timestamp": str(curr_logs[-1].get("timestamp", cutoff)),
+                        "timestamp": str(curr_logs[-1].get("timestamp", cutoff_str)),
                         "log_timestamps": [str(lg.get("timestamp", "")) for lg in curr_logs],
                         "text": f"当期可见行为日志 ({q_sample_id}):\n"
                         + "\n".join(f"[{lg.get('timestamp', '')}] {lg.get('content', '')}" for lg in curr_logs),
                     }
                 )
 
-            snapshot_sha = hashlib.sha256(
-                json.dumps(units, sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()
+            snapshot_sha = compute_units_snapshot_sha256(units)
 
             for t_key, t_obj in (q_sess.get("topics") or {}).items():
                 case_id = f"pal/{uid}/{q_sample_id}/{t_key}"
@@ -425,7 +512,7 @@ def build_pal_cases_from_raw(
                         "legacy_case_id": legacy_case_id,
                         "domain": "pal",
                         "user_id": uid,
-                        "cutoff_timestamp": cutoff,
+                        "cutoff_timestamp": cutoff_str,
                         "cutoff_mode": cutoff_mode,
                         "prior_query_session_ids": list(prior_query_ids),
                         "snapshot_sha256": snapshot_sha,
@@ -433,7 +520,7 @@ def build_pal_cases_from_raw(
                         "history_units": units,
                     }
                 )
-                gold_entry = {
+                gold_cases[case_id] = {
                     "case_id": case_id,
                     "legacy_case_id": legacy_case_id,
                     "user_id": uid,
@@ -441,13 +528,11 @@ def build_pal_cases_from_raw(
                     "implicit_needs": t_obj.get("implicit_needs", ""),
                     "requirement": t_obj.get("requirement", ""),
                 }
-                gold_cases[case_id] = gold_entry
 
     return visible_cases, gold_cases
 
 
 def _pack_personamem_messages(msgs: list[dict[str, Any]]) -> list[str]:
-    """Deterministically pack PersonaMem-v2 chat_history turns identically to pilot preparation."""
     packed: list[str] = []
     i = 0
     while i < len(msgs):
@@ -475,18 +560,14 @@ def verify_personamem_upstream_row(
     strict_expected: bool = True,
     fetch_bytes_fn: Any = None,
 ) -> dict[str, Any]:
-    """Byte-level SHA-256 verification of an upstream PersonaMem-v2 row (e.g. #2368) against frozen digests.
-
-    Accepts optional `fetch_bytes_fn(url) -> bytes` for deterministic offline unit tests,
-    and performs live pinned-revision downloads on networked hosts when omitted.
-    """
+    """Byte-level SHA-256 verification of an upstream PersonaMem-v2 row (e.g. #2368) against frozen digests."""
     if expected_hist_sha256 is None and row_idx == 2368 and hf_rev == HF_PERSONAMEM_REV:
         expected_hist_sha256 = FROZEN_PERSONAMEM_ROW2368_HIST_SHA256
 
     base = f"https://huggingface.co/datasets/bowen-upenn/PersonaMem-v2/resolve/{hf_rev}"
 
     def _default_fetch(url: str) -> bytes:
-        req = urllib.request.Request(url, headers={"User-Agent": "du-dhg-audit/3.3"})
+        req = urllib.request.Request(url, headers={"User-Agent": "du-dhg-audit/3.4"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             return resp.read()
 

@@ -161,8 +161,8 @@ def decide_node_pair_relation(
     rel, direction = classify_scope_relation(
         node_old.scope,
         node_new.scope,
-        has_provenance_a=bool(node_old.scope_provenance or not node_old.scope),
-        has_provenance_b=bool(node_new.scope_provenance or not node_new.scope),
+        has_provenance_a=bool((node_old.scope_provenance and node_old.scope_provenance_verified) or not node_old.scope),
+        has_provenance_b=bool((node_new.scope_provenance and node_new.scope_provenance_verified) or not node_new.scope),
     )
 
     if rel == "DISJOINT":
@@ -174,9 +174,9 @@ def decide_node_pair_relation(
     if rel == "SUBSUME":
         if same_value or not has_comparable_values:
             return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
-        # Anti-spurious-exception guard: the narrower child scope MUST have verbatim provenance!
+        # Anti-spurious-exception guard: narrower child scope MUST have grounded verbatim provenance!
         child_node = node_new if direction == "a_subsumes_b" else node_old
-        if not child_node.scope_provenance:
+        if not (child_node.scope_provenance and child_node.scope_provenance_verified):
             return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
         if direction == "a_subsumes_b":
             # old is parent general rule, new is specific exception
