@@ -30,6 +30,8 @@ from .schema import (
     ScopeEdge,
     StateEdge,
     SupportHyperedge,
+    canonicalize_slot,
+    infer_topic_bucket,
 )
 from .scope_algebra import (
     AdjudicationResult,

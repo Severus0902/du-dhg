@@ -76,7 +76,38 @@ class VLLMClient:
             _rr_idx += 1
             return p
 
-    def generate(
+    def count_tokens(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        timeout: int = 30,
+    ) -> int | None:
+        """Query vLLM `/tokenize` endpoint for exact prompt token verification (prevents silent truncation)."""
+        msgs = []
+        if system:
+            msgs.append({"role": "system", "content": system})
+        msgs.append({"role": "user", "content": prompt})
+        body: dict[str, Any] = {
+            "model": self.cfg.vllm_model,
+            "messages": msgs,
+            "add_generation_prompt": True,
+            "chat_template_kwargs": {"enable_thinking": self.cfg.enable_thinking},
+        }
+        headers = {"Content-Type": "application/json"}
+        port = self._next_port()
+        try:
+            url = f"http://{self.cfg.vllm_host}:{port}/tokenize"
+            data = _http_post_json(url, body, headers, timeout)
+            if "count" in data:
+                return int(data["count"])
+            if isinstance(data.get("tokens"), list):
+                return len(data["tokens"])
+        except Exception:
+            return None
+        return None
+
+    def generate_with_usage(
         self,
         prompt: str,
         *,
@@ -86,7 +117,7 @@ class VLLMClient:
         repetition_penalty: float = 1.08,
         json_mode: bool = False,
         timeout: int = 180,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, dict[str, int]]:
         msgs = []
         if system:
             msgs.append({"role": "system", "content": system})
@@ -110,11 +141,39 @@ class VLLMClient:
                 url = f"http://{self.cfg.vllm_host}:{port}/v1/chat/completions"
                 data = _http_post_json(url, body, headers, timeout)
                 ch = data["choices"][0]
-                return ch["message"]["content"].strip(), ch.get("finish_reason", "stop")
+                raw_usage = data.get("usage") or {}
+                usage = {
+                    "prompt_tokens": int(raw_usage.get("prompt_tokens", 0)),
+                    "completion_tokens": int(raw_usage.get("completion_tokens", 0)),
+                    "total_tokens": int(raw_usage.get("total_tokens", 0)),
+                }
+                return ch["message"]["content"].strip(), ch.get("finish_reason", "stop"), usage
             except Exception as exc:
                 last_err = exc
                 time.sleep(1.5 * (attempt + 1))
         raise RuntimeError(f"vLLM call failed after 5 retries: {last_err}")
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 900,
+        repetition_penalty: float = 1.08,
+        json_mode: bool = False,
+        timeout: int = 180,
+    ) -> tuple[str, str]:
+        text, finish, _ = self.generate_with_usage(
+            prompt,
+            system=system,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            json_mode=json_mode,
+            timeout=timeout,
+        )
+        return text, finish
 
 
 class OpenAIChatClient:
@@ -123,7 +182,7 @@ class OpenAIChatClient:
     def __init__(self, cfg: DUDHGConfig):
         self.cfg = cfg
 
-    def generate(
+    def generate_with_usage(
         self,
         prompt: str,
         *,
@@ -133,7 +192,7 @@ class OpenAIChatClient:
         json_mode: bool = False,
         timeout: int = 120,
         **_: Any,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, dict[str, int]]:
         if not self.cfg.api_key:
             raise ValueError("OPENAI_API_KEY is not set.")
         msgs = []
@@ -158,11 +217,39 @@ class OpenAIChatClient:
             try:
                 data = _http_post_json(url, body, headers, timeout)
                 ch = data["choices"][0]
-                return ch["message"]["content"].strip(), ch.get("finish_reason", "stop")
+                raw_usage = data.get("usage") or {}
+                usage = {
+                    "prompt_tokens": int(raw_usage.get("prompt_tokens", 0)),
+                    "completion_tokens": int(raw_usage.get("completion_tokens", 0)),
+                    "total_tokens": int(raw_usage.get("total_tokens", 0)),
+                }
+                return ch["message"]["content"].strip(), ch.get("finish_reason", "stop"), usage
             except Exception as exc:
                 last_err = exc
                 time.sleep(2.0 * (attempt + 1))
         raise RuntimeError(f"OpenAI API call failed after 5 retries: {last_err}")
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 900,
+        json_mode: bool = False,
+        timeout: int = 120,
+        **kwargs: Any,
+    ) -> tuple[str, str]:
+        text, finish, _ = self.generate_with_usage(
+            prompt,
+            system=system,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            timeout=timeout,
+            **kwargs,
+        )
+        return text, finish
 
 
 class RetrieverServiceClient:

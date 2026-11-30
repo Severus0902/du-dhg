@@ -36,6 +36,7 @@ from .schema import (
     StateEdge,
     SupportHyperedge,
     canonicalize_slot,
+    is_comparison_slot,
     is_same_as_speaker,
     is_valid_anchor,
     normalize_key,
@@ -600,15 +601,19 @@ class DUDHGWriter:
         If EQUAL + same_value is found on an existing node, merges as an OR alternative
         support hyperedge instead of duplicating the node!
         """
-        same_slot_existing = [
-            n
-            for n in bank.nodes.values()
-            if n.support_bit == 1
-            and n.temporal_active
-            and n.owner == candidate.owner
-            and n.slot
-            and normalize_key(n.slot) == normalize_key(candidate.slot)
-        ]
+        same_slot_existing = (
+            [
+                n
+                for n in bank.nodes.values()
+                if n.support_bit == 1
+                and n.temporal_active
+                and n.owner == candidate.owner
+                and is_comparison_slot(n.slot)
+                and normalize_key(n.slot) == normalize_key(candidate.slot)
+            ]
+            if is_comparison_slot(candidate.slot)
+            else []
+        )
 
         # Check for EQUAL + same_value merge first (OR alternative support group!)
         for old_node in same_slot_existing:
@@ -625,8 +630,8 @@ class DUDHGWriter:
                     rationale=rationale or candidate.rationale,
                     required_atom_values=dict(required_atom_values or {}),
                 )
-                evaluate_hyperedge(bank, hedge)
                 bank.add_hyperedge(hedge)
+                evaluate_hyperedge(bank, hedge)
                 recompute_node(bank, old_node.node_id)
                 return old_node
 
@@ -641,8 +646,8 @@ class DUDHGWriter:
             rationale=rationale or candidate.rationale,
             required_atom_values=dict(required_atom_values or {}),
         )
-        evaluate_hyperedge(bank, hedge)
         bank.add_hyperedge(hedge)
+        evaluate_hyperedge(bank, hedge)
         recompute_node(bank, candidate.node_id)
 
         # Link 5-way scope edges against every active same-slot peer
@@ -769,14 +774,21 @@ class DUDHGWriter:
             if len(premise_ids) < 2:
                 continue
 
+            d_entity = str(verdict.get("entity", seed_atom.entity)).strip()[:80]
+            d_prop = str(verdict.get("proposition", "")).strip()[:350]
+            d_slot = canonicalize_slot(
+                str(verdict.get("slot", seed_atom.slot or "derived_constraint")).strip()[:80],
+                entity=d_entity,
+                proposition=d_prop,
+            )
             node = ConditionalNode(
                 node_id=bank.next_node_id(),
-                proposition=str(verdict.get("proposition", "")).strip()[:350],
+                proposition=d_prop,
                 rule_kind=str(verdict.get("rule_kind", "hard_constraint")),
                 owner=seed_atom.owner,
                 owner_name=seed_atom.owner_name,
-                entity=str(verdict.get("entity", seed_atom.entity)).strip()[:80],
-                slot=str(verdict.get("slot", seed_atom.slot or "derived_constraint")).strip()[:80],
+                entity=d_entity,
+                slot=d_slot,
                 value=str(verdict.get("value", "")).strip()[:120],
                 scope=dict(verdict.get("scope") or seed_atom.scope),
                 scope_provenance=str(verdict.get("scope_provenance", seed_atom.scope_provenance))[:200],

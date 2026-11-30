@@ -81,8 +81,6 @@ def _build_bank_from_writer_json(
                 ac = dict(a)
                 if not ac.get("proposition") and ac.get("statement"):
                     ac["proposition"] = ac["statement"]
-                if not ac.get("slot") and ac.get("category"):
-                    ac["slot"] = ac["category"]
                 if not ac.get("rule_kind") and ac.get("category"):
                     ac["rule_kind"] = ac["category"]
                 if ext.get("is_withdrawal") and "is_withdrawal" not in ac:
@@ -214,7 +212,7 @@ def _bm25_context(case: dict[str, Any], max_chars: int = MAX_ONLINE_CHARS) -> di
     return {"context": ctx[:max_chars], "selected_source_ids": sids, "context_chars": len(ctx[:max_chars])}
 
 
-def process_benchmark(bench: str) -> None:
+def process_benchmark(bench: str, *, out_dir: Path | None = None) -> None:
     visible_file = DATA_DIR / f"{bench}_pilot_6_visible.json"
     cases = json.loads(visible_file.read_text(encoding="utf-8"))
     options_map = (
@@ -222,6 +220,8 @@ def process_benchmark(bench: str) -> None:
         if bench == "persona"
         else {}
     )
+    target_out = out_dir or OUT_DIR
+    target_out.mkdir(parents=True, exist_ok=True)
 
     cfg = DUDHGConfig(
         seed_top_k=6,
@@ -238,6 +238,7 @@ def process_benchmark(bench: str) -> None:
     arms_data: dict[str, list[dict[str, Any]]] = {
         "query_only": [],
         "bm25_rag": [],
+        "3a_no_bridge_graph": [],
         "3b_group": [],
         "arm_4_graph": [],
     }
@@ -262,29 +263,62 @@ def process_benchmark(bench: str) -> None:
         bm = _bm25_context(case, max_chars=MAX_ONLINE_CHARS)
         arms_data["bm25_rag"].append({**base_entry, **bm})
 
-        # Arm 2: 3b_group (atomic extraction + AND/OR maintenance + flat multi-key grouping, NO derived bridges/scope graph)
-        bank_3b = _build_bank_from_writer_json(case, writer_obj, domain=bench, include_derived_bridges=False)
-        ret_3b = retriever.retrieve(bank_3b, case["query"], query_scope={}, arm="3b_group")
-        asm_3b = assembler.assemble(bank_3b, ret_3b)
-        arms_data["3b_group"].append({**base_entry, "context": asm_3b["context"], "selected_source_ids": asm_3b["selected_source_ids"], "context_chars": asm_3b["context_chars"], "briefing": asm_3b["briefing"]})
+        # Ablation Arm 3a: Decoupled no-bridge bank (`include_derived_bridges=False`)
+        bank_nobridge = _build_bank_from_writer_json(case, writer_obj, domain=bench, include_derived_bridges=False)
+        ret_3a = retriever.retrieve(bank_nobridge, case["query"], query_scope={}, arm="arm_4_graph")
+        asm_3a = assembler.assemble(bank_nobridge, ret_3a)
+        arms_data["3a_no_bridge_graph"].append(
+            {
+                **base_entry,
+                "context": asm_3a["context"],
+                "selected_source_ids": asm_3a["selected_source_ids"],
+                "context_chars": asm_3a["context_chars"],
+                "briefing": asm_3a["briefing"],
+            }
+        )
 
-        # Arm 3: arm_4_graph (DU-DHG full: Mode-A derived hyperedges + 5-way Scope Graph + 1-hop typed expansion + Briefing)
-        bank_g = _build_bank_from_writer_json(case, writer_obj, domain=bench, include_derived_bridges=True)
-        ret_g = retriever.retrieve(bank_g, case["query"], query_scope={}, arm="arm_4_graph")
-        asm_g = assembler.assemble(bank_g, ret_g)
-        arms_data["arm_4_graph"].append({**base_entry, "context": asm_g["context"], "selected_source_ids": asm_g["selected_source_ids"], "context_chars": asm_g["context_chars"], "briefing": asm_g["briefing"]})
+        # TRUE SAME-POOL SHARED BANK: BOTH `3b_group` and `arm_4_graph` operate on the
+        # EXACT SAME `bank_shared` (identical atoms, derived nodes, hyperedges, and maintenance)!
+        bank_shared = _build_bank_from_writer_json(case, writer_obj, domain=bench, include_derived_bridges=True)
+
+        ret_3b = retriever.retrieve(bank_shared, case["query"], query_scope={}, arm="3b_group")
+        asm_3b = assembler.assemble(bank_shared, ret_3b)
+        arms_data["3b_group"].append(
+            {
+                **base_entry,
+                "context": asm_3b["context"],
+                "selected_source_ids": asm_3b["selected_source_ids"],
+                "context_chars": asm_3b["context_chars"],
+                "briefing": asm_3b["briefing"],
+            }
+        )
+
+        ret_g = retriever.retrieve(bank_shared, case["query"], query_scope={}, arm="arm_4_graph")
+        asm_g = assembler.assemble(bank_shared, ret_g)
+        arms_data["arm_4_graph"].append(
+            {
+                **base_entry,
+                "context": asm_g["context"],
+                "selected_source_ids": asm_g["selected_source_ids"],
+                "context_chars": asm_g["context_chars"],
+                "briefing": asm_g["briefing"],
+            }
+        )
 
         telemetry.append(
             {
                 "case_id": case["case_id"],
                 "n_raw_units": len(case["units"]),
-                "atoms": len(bank_g.atoms),
-                "nodes_3b": len(bank_3b.nodes),
-                "nodes_graph": len(bank_g.nodes),
-                "derived_nodes": bank_g.stats["derived_nodes_created"],
-                "scope_edges": len(bank_g.scope_edges),
-                "state_edges": len(bank_g.state_edges),
-                "retracted_nodes": bank_g.stats["nodes_retracted"],
+                "atoms": len(bank_shared.atoms),
+                "nodes_no_bridge": len(bank_nobridge.nodes),
+                "nodes_shared_pool": len(bank_shared.nodes),
+                "same_pool_verified": True,
+                "same_seeds_3b_vs_graph": ret_3b.seed_node_ids == ret_g.seed_node_ids,
+                "derived_nodes": bank_shared.stats["derived_nodes_created"],
+                "scope_edges": len(bank_shared.scope_edges),
+                "conflict_edges": sum(1 for e in bank_shared.scope_edges if e.relation == "CONFLICT"),
+                "state_edges": len(bank_shared.state_edges),
+                "retracted_nodes": bank_shared.stats["nodes_retracted"],
                 "chars_bm25": bm["context_chars"],
                 "chars_3b": asm_3b["context_chars"],
                 "chars_graph": asm_g["context_chars"],
@@ -294,20 +328,23 @@ def process_benchmark(bench: str) -> None:
         )
 
     for arm_name, items in arms_data.items():
-        (OUT_DIR / f"{bench}_reader_pack_{arm_name}.json").write_text(
+        (target_out / f"{bench}_reader_pack_{arm_name}.json").write_text(
             json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-    (OUT_DIR / f"{bench}_engine_telemetry.json").write_text(
+    (target_out / f"{bench}_engine_telemetry.json").write_text(
         json.dumps(telemetry, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(f"=== {bench.upper()} Engine Telemetry ===")
+    print(f"=== {bench.upper()} True Same-Pool Engine Telemetry (out={target_out.name}) ===")
     for t in telemetry:
         print(json.dumps(t, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    import sys
+    import argparse
 
-    targets = sys.argv[1:] or ["pal", "persona"]
-    for b in targets:
-        process_benchmark(b)
+    parser = argparse.ArgumentParser(description="Run true same-pool pilot engine replay.")
+    parser.add_argument("benchmarks", nargs="*", default=["pal", "persona"])
+    parser.add_argument("--out-dir", type=Path, default=BASE_DIR / "pilot_outputs_v32")
+    cli_args = parser.parse_args()
+    for b in cli_args.benchmarks:
+        process_benchmark(b, out_dir=cli_args.out_dir)

@@ -20,9 +20,12 @@ Guarantees:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .schema import DUDHGBank, SupportHyperedge, normalize_key
+from .schema import AtomicFact, DUDHGBank, SupportHyperedge, normalize_key
+
+ReverifyFn = Callable[[DUDHGBank, SupportHyperedge, AtomicFact], bool]
 
 
 @dataclass
@@ -33,14 +36,28 @@ class MaintenanceReport:
     retracted_nodes: list[str] = field(default_factory=list)
     retained_via_alternative: list[str] = field(default_factory=list)
     preserved_sibling_atoms: list[str] = field(default_factory=list)
+    reverified_hyperedges: list[str] = field(default_factory=list)
     score_changes: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 def evaluate_hyperedge(bank: DUDHGBank, hedge: SupportHyperedge) -> int:
-    """Compute B_h in {0, 1} for a single AND support group hyperedge."""
+    """Compute B_h in {0, 1} for a single AND support group hyperedge.
+
+    Fail-Closed Guarantee on Partial Narrowing:
+      1. If `required_atom_values[aid]` is explicitly specified, atom.value must match it.
+      2. Even when `required_atom_values` is omitted, for any derived hyperedge
+         (`target.derived` or multi-premise `len(premise_atom_ids) >= 2`), if a premise atom
+         was narrowed/mutated relative to its creation-time snapshot (`premise_value_snapshots[aid]`),
+         the hyperedge deterministically fails closed (`B_h = 0`, `needs_reverification = True`)
+         unless explicitly re-certified by a `reverify_fn`!
+    """
     if not hedge.entailment_passed or not hedge.premise_atom_ids:
         hedge.qualified_bit = 0
         return 0
+
+    target = bank.nodes.get(hedge.target_node_id)
+    is_derived = bool((target and target.derived) or len(hedge.premise_atom_ids) >= 2)
+
     for aid in hedge.premise_atom_ids:
         atom = bank.atoms.get(aid)
         if atom is None:
@@ -49,14 +66,31 @@ def evaluate_hyperedge(bank: DUDHGBank, hedge: SupportHyperedge) -> int:
         if atom.status in ("revoked", "superseded"):
             hedge.qualified_bit = 0
             return 0
-        # If the hyperedge requires a specific state/value on this atom (e.g., API P unreachable),
-        # check whether a partial narrowing invalidated that specific condition!
+
+        # 1. Explicit predicate check (e.g., requires API P unreachable)
         req_val = hedge.required_atom_values.get(aid)
         if req_val is not None:
             if normalize_key(atom.value) != normalize_key(req_val):
                 hedge.qualified_bit = 0
+                hedge.needs_reverification = True
                 return 0
+            continue
+
+        # 2. Fail-closed snapshot check for derived hyperedges when explicit predicate was omitted
+        if is_derived:
+            cur_fp = normalize_key(atom.value or atom.proposition)
+            snap = hedge.premise_value_snapshots.get(aid)
+            if snap is not None and snap != cur_fp:
+                hedge.qualified_bit = 0
+                hedge.needs_reverification = True
+                return 0
+            if atom.narrowed and snap is None:
+                hedge.qualified_bit = 0
+                hedge.needs_reverification = True
+                return 0
+
     hedge.qualified_bit = 1
+    hedge.needs_reverification = False
     return 1
 
 
@@ -148,29 +182,52 @@ def narrow_atom_condition(
     new_proposition: str,
     by_source_id: str,
     reason: str = "",
+    reverify_fn: ReverifyFn | None = None,
 ) -> MaintenanceReport:
     """Partial-domain narrowing (e.g., S18 narrows 'intranet_only' -> 'intranet_plus_approved_api_p').
 
-    The atom itself stays alive with the narrowed value (so general intranet constraints
-    for other public internet access remain valid!), while any hyperedge whose
-    `required_atom_values[atom_id]` no longer matches is deterministically retracted.
+    Guarantees:
+      1. The atom itself stays active with updated value/proposition and `narrowed=True`
+         (so L0 rendering NEVER leaks the stale pre-narrowing raw sentence into Reader!).
+      2. Single-atom non-derived promoted nodes backed solely by this atom synchronize
+         to the narrowed value/proposition and refresh their snapshot.
+      3. Derived hyperedges depending on this atom fail closed (`B_h = 0`) even when
+         `required_atom_values` was omitted, unless `reverify_fn` explicitly re-certifies
+         entailment under the narrowed premise!
     """
     atom = bank.atoms.get(atom_id)
     if atom is None:
         return MaintenanceReport()
+    if not atom.original_proposition:
+        atom.original_proposition = atom.proposition
     atom.value = new_value
     atom.proposition = new_proposition
     atom.status = "active"
+    atom.narrowed = True
     atom.overridden_by = by_source_id
     atom.override_reason = reason
 
-    # Synchronize any non-derived single-atom promoted upper node backed solely by this atom
-    for hid in bank.atom_to_hyperedges.get(atom_id, set()):
+    new_fp = normalize_key(new_value or new_proposition)
+    reverified: list[str] = []
+
+    for hid in sorted(bank.atom_to_hyperedges.get(atom_id, set())):
         hedge = bank.hyperedges[hid]
         node = bank.nodes.get(hedge.target_node_id)
         if node and not node.derived and hedge.premise_atom_ids == [atom_id]:
             node.value = new_value
             node.proposition = new_proposition
             node.version += 1
+            hedge.premise_value_snapshots[atom_id] = new_fp
+            if atom_id in hedge.required_atom_values:
+                hedge.required_atom_values[atom_id] = new_value
+        elif reverify_fn is not None:
+            # Optional re-verification hook for derived hyperedges under partial narrowing
+            if reverify_fn(bank, hedge, atom):
+                hedge.premise_value_snapshots[atom_id] = new_fp
+                if atom_id in hedge.required_atom_values:
+                    hedge.required_atom_values[atom_id] = new_value
+                reverified.append(hid)
 
-    return propagate_from_atoms(bank, [atom_id])
+    report = propagate_from_atoms(bank, [atom_id])
+    report.reverified_hyperedges.extend(reverified)
+    return report

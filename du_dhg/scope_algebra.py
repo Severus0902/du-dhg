@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .schema import ConditionalNode, normalize_key
+from .schema import ConditionalNode, is_comparison_slot, normalize_key
 
 # Dimensions where two distinct canonical values are mutually exclusive by definition
 # (unless the query explicitly declares a hybrid/mixed compound condition like "business+family").
@@ -119,6 +119,18 @@ def classify_scope_relation(
     return "UNKNOWN", "symmetric"
 
 
+_GENERIC_ENTITIES = {"", "user", "self", "general", "preference", "system", "constraint", "task", "item"}
+
+
+def _entities_compatible(ent_a: str, ent_b: str) -> bool:
+    """Two nodes only compete on the same slot if they target compatible entities."""
+    na = normalize_key(ent_a)
+    nb = normalize_key(ent_b)
+    if na in _GENERIC_ENTITIES or nb in _GENERIC_ENTITIES:
+        return True
+    return na == nb or (na in nb) or (nb in na)
+
+
 def decide_node_pair_relation(
     node_new: ConditionalNode,
     node_old: ConditionalNode,
@@ -135,10 +147,14 @@ def decide_node_pair_relation(
         # Cross-slot rules coexist independently; joint feasibility is evaluated at read time.
         return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
 
+    if not _entities_compatible(node_new.entity, node_old.entity):
+        # Same slot applied to two distinct concrete entities (e.g. api_p vs api_q) does not conflict!
+        return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
+
+    has_comparable_values = bool(normalize_key(node_new.value) and normalize_key(node_old.value))
     if same_value is None:
         same_value = bool(
-            node_new.value
-            and node_old.value
+            has_comparable_values
             and normalize_key(node_new.value) == normalize_key(node_old.value)
         )
 
@@ -165,7 +181,7 @@ def decide_node_pair_relation(
         return "SUBSUME_EXCEPTION", node_new.node_id, node_old.node_id
 
     if rel == "OVERLAP":
-        if same_value:
+        if same_value or not has_comparable_values:
             return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
         if explicit_override:
             return "REVISE_SAME_SCOPE", node_new.node_id, node_old.node_id
@@ -174,6 +190,9 @@ def decide_node_pair_relation(
     # rel == "EQUAL"
     if same_value:
         return "MERGE_SUPPORT", node_old.node_id, node_new.node_id
+    if not has_comparable_values:
+        # Unstructured notes lacking comparable opposing values coexist instead of false-conflicting
+        return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
     if explicit_override:
         return "REVISE_SAME_SCOPE", node_new.node_id, node_old.node_id
     return "CONFLICT", node_old.node_id, node_new.node_id
@@ -271,9 +290,37 @@ class ScopeAdjudicator:
             else:
                 underspec_ids.add(node.node_id)
 
+        # If pre-indexed `scope_edges` are not passed (e.g., `3b_group` flat non-graph control),
+        # compute exact pairwise scope relations on-the-fly over the retrieved `live` candidate set
+        # so both arms share identical adjudicator rules without leaking graph edges into `3b_group`.
+        effective_edges: list[Any]
+        if scope_edges is not None:
+            effective_edges = list(scope_edges)
+        else:
+            from .schema import ScopeEdge
+
+            effective_edges = []
+            for i in range(len(live)):
+                for j in range(i + 1, len(live)):
+                    u, v = live[i], live[j]
+                    if u.owner != v.owner or not is_comparison_slot(u.slot) or normalize_key(u.slot) != normalize_key(v.slot):
+                        continue
+                    rel, src_id, dst_id = decide_node_pair_relation(v, u, explicit_override=False)
+                    if rel in ("SUBSUME_EXCEPTION", "CONFLICT", "COEXIST_DISJOINT"):
+                        effective_edges.append(
+                            ScopeEdge(
+                                edge_id=f"ONTF_{i}_{j}",
+                                relation=rel,
+                                src_node_id=src_id,
+                                dst_node_id=dst_id,
+                                slot=u.slot,
+                                reason=f"{rel} on slot '{u.slot}'",
+                            )
+                        )
+
         # Step 2: Apply directional SUBSUME_EXCEPTION (specific active child overrides conflicting parent slot)
         suppressed_parents: set[str] = set()
-        for se in scope_edges or []:
+        for se in effective_edges:
             if se.relation == "SUBSUME_EXCEPTION":
                 parent_id, child_id = se.src_node_id, se.dst_node_id
                 if parent_id in matched_ids and child_id in matched_ids:
@@ -288,7 +335,7 @@ class ScopeAdjudicator:
         seen_pairs: set[tuple[str, str]] = set()
 
         # 3a. Explicit CONFLICT edges whose endpoints are both MATCH or UNDERSPECIFIED
-        for se in scope_edges or []:
+        for se in effective_edges:
             if se.relation == "CONFLICT":
                 u, v = se.src_node_id, se.dst_node_id
                 if u in by_id and v in by_id and match_state[u] != "MISMATCH" and match_state[v] != "MISMATCH":
@@ -301,7 +348,7 @@ class ScopeAdjudicator:
                         conflicted_node_ids.update(pair)
 
         # 3b. Hybrid query collision: two COEXIST_DISJOINT rules BOTH match a compound query (e.g., business+family)
-        for se in scope_edges or []:
+        for se in effective_edges:
             if se.relation == "COEXIST_DISJOINT":
                 u, v = se.src_node_id, se.dst_node_id
                 if u in matched_ids and v in matched_ids:

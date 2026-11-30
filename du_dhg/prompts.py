@@ -53,7 +53,7 @@ Output ONLY valid JSON:
       "owner_name": "actual subject name",
       "rule_kind": "soft_preference | hard_constraint | fact | goal | withdrawal",
       "entity": "canonical target entity or event",
-      "slot": "comparison slot name (e.g. hotel_choice, network_access, venue)",
+      "slot": "fine-grained functional comparison attribute (e.g. work_hours, meeting_limit, hotel_choice, network_access, venue; NEVER generic labels like preference/constraint/偏好方案/拒绝对象)",
       "value": "normalized concise value or constraint polarity",
       "proposition": "one grounded sentence preserving owner and qualifiers",
       "scope": {"dim": "val"},

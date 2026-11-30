@@ -55,42 +55,95 @@ def normalize_key(text: str) -> str:
     return s
 
 
-# Controlled macro-slot mapping to prevent free-form LLM slot drift from fragmenting ScopeEdges
-_MACRO_SLOT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("inventory_ops", ("inventory", "warehouse", "stock", "盘点", "仓库", "库存", "物流", "标签")),
-    ("work_efficiency", ("work", "efficiency", "time_manage", "schedule", "routine", "pomodoro", "focus", "document", "task", "工作", "效率", "时间", "日程", "文档", "作息", "专注", "加班")),
-    ("health_medical", ("health", "medical", "sleep", "pain", "stomach", "blood_pressure", "exercise", "injury", "wrist", "therapy", "stress", "eye", "健康", "医疗", "胃", "血压", "睡眠", "运动", "久坐", "颈", "肩", "腰", "压力")),
-    ("diet_nutrition", ("diet", "food", "meal", "coffee", "dessert", "eat", "drink", "nutrition", "饮食", "餐", "吃", "喝", "咖啡", "外卖", "营养")),
-    ("finance_budget", ("finance", "saving", "budget", "expense", "spending", "money", "cost", "储蓄", "开销", "消费", "预算", "记账", "理财", "经济")),
-    ("family_parenting", ("family", "parent", "child", "kid", "daughter", "son", "spouse", "wife", "husband", "亲子", "孩子", "女儿", "儿子", "家庭", "父母", "配偶", "陪伴")),
-    ("travel_hotel", ("hotel", "travel", "trip", "flight", "commute", "酒店", "出差", "旅行", "行程")),
-    ("home_living", ("home", "decor", "living_room", "furniture", "apartment", "garden", "家居", "装修", "房间")),
-    ("leisure_entertainment", ("music", "playlist", "sport", "hiking", "movie", "book", "hobby", "comedy", "音乐", "歌单", "徒步", "电影", "娱乐")),
+# Strict functional-attribute synonym table: merges ONLY true lexical/bilingual aliases
+# of the SAME single-valued comparison slot (never collapses orthogonal facets such as
+# `work_hours` vs `meeting_limit` into one coarse topic bucket!).
+_FUNCTIONAL_SLOT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("work_hours", ("work_hours", "working_hours", "work_start_time", "start_time", "office_hours", "上班时间", "工作时间", "工作时段")),
+    ("meeting_limit", ("meeting_limit", "meeting_cap", "max_meetings", "max_daily_meetings", "daily_meeting_limit", "会议次数上限", "每日会议上限", "会议上限")),
+    ("sleep_schedule", ("sleep_schedule", "bedtime", "sleep_time", "wake_time", "睡眠时间", "就寝时间", "作息时间")),
+    ("hotel_choice", ("hotel_choice", "hotel_preference", "lodging_choice", "accommodation_choice", "酒店选择", "酒店偏好", "住宿偏好")),
+    ("budget_limit", ("budget_limit", "budget_cap", "spending_limit", "cost_limit", "预算上限", "消费上限", "开销上限")),
+    ("dietary_restriction", ("dietary_restriction", "food_allergy", "allergy_restriction", "diet_restriction", "饮食禁忌", "食物过敏", "忌口")),
+    ("beverage_preference", ("beverage_preference", "coffee_preference", "drink_preference", "饮品偏好", "咖啡偏好")),
+    ("home_decor_palette", ("home_decor_palette", "decor_color", "home_decor_color", "color_palette", "家居配色", "装修色调")),
+    ("summary_format", ("summary_format", "report_format", "汇报格式", "摘要格式")),
+    ("language", ("language", "report_language", "output_language", "汇报语言", "输出语言")),
+    ("network_access", ("network_access", "network_policy", "网络访问", "网络限制")),
+    ("venue", ("venue", "meeting_venue", "location_venue", "会议室", "场地")),
+)
+
+_ALIAS_TO_CANONICAL_SLOT: dict[str, str] = {}
+for _canon, _aliases in _FUNCTIONAL_SLOT_ALIASES:
+    for _al in _aliases:
+        _ALIAS_TO_CANONICAL_SLOT[normalize_key(_al)] = _canon
+        _ALIAS_TO_CANONICAL_SLOT[re.sub(r"[\s\-]+", "_", normalize_key(_al))] = _canon
+
+# Optional coarse topical buckets for telemetry/reporting ONLY (never used for conflict detection!)
+_TOPIC_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("inventory_ops", ("inventory", "warehouse", "stock", "盘点", "仓库", "库存", "物流")),
+    ("work_schedule", ("work", "meeting", "schedule", "routine", "pomodoro", "focus", "工作", "会议", "日程", "专注")),
+    ("health_medical", ("health", "medical", "sleep", "pain", "stomach", "injury", "wrist", "therapy", "健康", "医疗", "睡眠", "运动")),
+    ("diet_nutrition", ("diet", "food", "meal", "coffee", "drink", "饮食", "餐", "咖啡")),
+    ("finance_budget", ("finance", "saving", "budget", "expense", "spending", "预算", "开销", "储蓄")),
+    ("family_parenting", ("family", "parent", "child", "spouse", "家庭", "父母", "孩子", "亲子")),
+    ("travel_hotel", ("hotel", "travel", "trip", "flight", "酒店", "出差", "旅行")),
+    ("home_living", ("home", "decor", "furniture", "apartment", "家居", "装修")),
 )
 
 
-def canonicalize_slot(raw_slot: str, *, entity: str = "", proposition: str = "") -> str:
-    """Map free-form LLM slot names onto stable macro-slots while preserving explicit structured slots."""
-    ns = normalize_key(raw_slot)
-    # Preserve explicit fine-grained schema slots used in exact task specs (e.g., venue, network_access, code_policy)
-    exact_keep = {
-        "venue", "network_access", "demo_system", "external_dependency", "offline_fallback",
-        "api_p_offline_fallback", "audit_offline", "hotel_choice", "code_policy", "summary_format",
-        "log_attachment", "language", "release_window", "seat", "withdrawal",
-    }
-    if ns in exact_keep or ns.startswith("aux_slot_"):
-        return ns
-    haystack = f"{ns} {normalize_key(entity)}".strip()
-    for macro, keywords in _MACRO_SLOT_RULES:
-        if any(kw in haystack for kw in keywords):
-            return macro
-    if ns:
-        return ns
-    prop_norm = normalize_key(proposition)
-    for macro, keywords in _MACRO_SLOT_RULES:
-        if any(kw in prop_norm for kw in keywords):
-            return macro
+def infer_topic_bucket(slot: str, entity: str = "", proposition: str = "") -> str:
+    """Coarse topical label for analytics/grouping ONLY (never used as mutual-exclusion slot)."""
+    haystack = normalize_key(f"{slot} {entity} {proposition}")
+    for bucket, kws in _TOPIC_BUCKET_RULES:
+        if any(kw in haystack for kw in kws):
+            return bucket
     return "general"
+
+
+GENERIC_SLOTS = {
+    "",
+    "general",
+    "other",
+    "misc",
+    "none",
+    "unknown",
+    "preference",
+    "constraint",
+    "fact",
+    "goal",
+    "withdrawal",
+    "soft_preference",
+    "hard_constraint",
+    "user_preference",
+    "self_preference",
+    "derived_requirement",
+    "derived_constraint",
+}
+
+
+def is_comparison_slot(slot: str) -> bool:
+    """True iff `slot` is a meaningful functional comparison attribute (not an empty/generic placeholder)."""
+    return normalize_key(slot) not in GENERIC_SLOTS
+
+
+def canonicalize_slot(raw_slot: str, *, entity: str = "", proposition: str = "") -> str:
+    """Normalize a functional comparison slot using strict synonym mapping only.
+
+    Orthogonal attributes (e.g., `上班时间` vs `会议次数上限`) remain distinct slots so
+    coexisting constraints never trigger false same-slot `CONFLICT` edges.
+    Empty or generic placeholder slots return `""` so unrelated nodes never form a clique.
+    """
+    _ = (entity, proposition)  # Retained in signature for caller compatibility
+    ns = normalize_key(raw_slot)
+    if ns in GENERIC_SLOTS:
+        return ""
+    ns_snake = re.sub(r"[\s\-]+", "_", ns)
+    if ns in _ALIAS_TO_CANONICAL_SLOT:
+        return _ALIAS_TO_CANONICAL_SLOT[ns]
+    if ns_snake in _ALIAS_TO_CANONICAL_SLOT:
+        return _ALIAS_TO_CANONICAL_SLOT[ns_snake]
+    return ns_snake if ns.isascii() else ns
 
 
 def is_valid_anchor(anchor: str) -> bool:
@@ -171,6 +224,8 @@ class AtomicFact:
     forbidden_scope: str = ""
     triggers: list[str] = field(default_factory=list)
     status: str = "active"           # active | revoked | superseded | narrowed
+    narrowed: bool = False           # True after partial-domain narrowing (blocks stale raw L0 leakage!)
+    original_proposition: str = ""   # Pre-narrowing proposition for audit provenance
     overridden_by: str | None = None
     override_reason: str = ""
     timestamp: str = ""
@@ -258,8 +313,12 @@ class SupportHyperedge:
     confidence: float = 0.85            # p_hat_h
     qualified_bit: int = 1              # B_h in {0, 1}
     rationale: str = ""
-    # Optional predicate condition on a premise atom's scope/value (e.g., requires API P unreachable)
+    # Optional explicit predicate condition on a premise atom's value (e.g., requires API P unreachable)
     required_atom_values: dict[str, str] = field(default_factory=dict)
+    # Automatic creation-time premise value/proposition snapshots: guarantees fail-closed retraction
+    # of derived hyperedges after premise narrowing even when `required_atom_values` is omitted!
+    premise_value_snapshots: dict[str, str] = field(default_factory=dict)
+    needs_reverification: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -418,7 +477,7 @@ class DUDHGBank:
 
     def _index_node_flat_groups(self, node: ConditionalNode) -> None:
         keys: list[tuple[str, str]] = []
-        if node.slot:
+        if is_comparison_slot(node.slot):
             ns = normalize_key(node.slot)
             keys.append(("slot", ns))
             keys.append(("owner_slot", f"{node.owner}:{ns}"))
@@ -430,6 +489,12 @@ class DUDHGBank:
                 bucket.append(node.node_id)
 
     def add_hyperedge(self, hedge: SupportHyperedge) -> None:
+        # Automatically capture creation-time premise snapshots so derived hyperedges
+        # fail closed upon premise narrowing even if `required_atom_values` was omitted.
+        for aid in hedge.premise_atom_ids:
+            if aid not in hedge.premise_value_snapshots and aid in self.atoms:
+                a = self.atoms[aid]
+                hedge.premise_value_snapshots[aid] = normalize_key(a.value or a.proposition)
         self.hyperedges[hedge.edge_id] = hedge
         self.node_to_hyperedges.setdefault(hedge.target_node_id, []).append(hedge.edge_id)
         for aid in hedge.premise_atom_ids:
@@ -476,9 +541,9 @@ class DUDHGBank:
                         sids.append(atom.source_id)
         return sids
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": "du-dhg-v1",
+    def to_dict(self, include_vecs: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "version": "du-dhg-v3.2",
             "domain": self.domain,
             "user_id": self.user_id,
             "raw_units": [u.to_dict() for u in self.raw_units],
@@ -492,6 +557,11 @@ class DUDHGBank:
             "state_edges": [e.to_dict() for e in self.state_edges],
             "stats": dict(self.stats),
         }
+        if include_vecs:
+            payload["raw_vecs"] = self.raw_vecs
+            payload["atom_vecs"] = self.atom_vecs
+            payload["node_vecs"] = self.node_vecs
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DUDHGBank":
@@ -511,5 +581,11 @@ class DUDHGBank:
             bank.add_scope_edge(ScopeEdge.from_dict(se))
         for st in data.get("state_edges", []):
             bank.add_state_edge(StateEdge.from_dict(st))
+        if "raw_vecs" in data:
+            bank.raw_vecs = [list(v) for v in (data.get("raw_vecs") or [])]
+        if "atom_vecs" in data:
+            bank.atom_vecs = {k: list(v) for k, v in (data.get("atom_vecs") or {}).items()}
+        if "node_vecs" in data:
+            bank.node_vecs = {k: list(v) for k, v in (data.get("node_vecs") or {}).items()}
         bank.stats.update(data.get("stats") or {})
         return bank

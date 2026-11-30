@@ -21,7 +21,7 @@ from typing import Any
 from .bm25 import SimpleBM25
 from .config import DUDHGConfig
 from .llm_clients import dot_product
-from .schema import DUDHGBank, ConditionalNode, normalize_key
+from .schema import DUDHGBank, ConditionalNode, is_comparison_slot, normalize_key
 from .scope_algebra import AdjudicationResult, ScopeAdjudicator
 
 EmbedFn = Callable[[list[str]], list[list[float]]]
@@ -163,11 +163,14 @@ class DualChannelGraphRetriever:
         candidate_nodes = [bank.nodes[nid] for nid in pool_ids if nid in bank.nodes]
 
         # Step 4: Shared 3-State ScopeMatch + Conflict-First Adjudication
+        # `3b_group` passes `scope_edges=None` (pure flat control: computes exact pairwise scope
+        # adjudication on-the-fly over its own expanded candidates with ZERO graph edge lookup);
+        # `arm_4_graph` uses the pre-indexed `bank.scope_edges`.
         adjudication = self.adjudicator.adjudicate(
             candidate_nodes,
             query_scope=q_scope,
             query_text=query,
-            scope_edges=bank.scope_edges,
+            scope_edges=None if arm == "3b_group" else bank.scope_edges,
             explicit_temp_override_slots=explicit_temp_override_slots,
         )
         # Re-rank adjudicated active lists by query relevance FIRST (tie-broken by support_score c(v)),
@@ -222,7 +225,7 @@ class DualChannelGraphRetriever:
             if not node:
                 continue
             keys: list[tuple[str, str]] = []
-            if node.slot:
+            if is_comparison_slot(node.slot):
                 keys.append(("owner_slot", f"{node.owner}:{normalize_key(node.slot)}"))
             if node.entity:
                 keys.append(("entity", normalize_key(node.entity)))
