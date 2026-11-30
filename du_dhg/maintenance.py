@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .schema import AtomicFact, DUDHGBank, SupportHyperedge, normalize_key
+from .schema import AtomicFact, DUDHGBank, SupportHyperedge, atom_premise_fingerprint, normalize_key
 
 ReverifyFn = Callable[[DUDHGBank, SupportHyperedge, AtomicFact], bool]
 
@@ -37,19 +37,24 @@ class MaintenanceReport:
     retained_via_alternative: list[str] = field(default_factory=list)
     preserved_sibling_atoms: list[str] = field(default_factory=list)
     reverified_hyperedges: list[str] = field(default_factory=list)
+    skipped_inactive_atoms: list[str] = field(default_factory=list)
     score_changes: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 def evaluate_hyperedge(bank: DUDHGBank, hedge: SupportHyperedge) -> int:
     """Compute B_h in {0, 1} for a single AND support group hyperedge.
 
-    Fail-Closed Guarantee on Partial Narrowing:
-      1. If `required_atom_values[aid]` is explicitly specified, atom.value must match it.
-      2. Even when `required_atom_values` is omitted, for any derived hyperedge
-         (`target.derived` or multi-premise `len(premise_atom_ids) >= 2`), if a premise atom
-         was narrowed/mutated relative to its creation-time snapshot (`premise_value_snapshots[aid]`),
-         the hyperedge deterministically fails closed (`B_h = 0`, `needs_reverification = True`)
-         unless explicitly re-certified by a `reverify_fn`!
+    Fail-Closed Guarantee on Partial Narrowing (v3.3):
+      1. Every premise atom must exist and have `status == "active"`.
+      2. If `required_atom_values[aid]` is specified, `atom.value` must match it.
+      3. For ANY derived hyperedge (`target.derived` or `len(premise_atom_ids) >= 2`),
+         ALWAYS compare current composite `atom_premise_fingerprint(atom)` (value + proposition + scope)
+         against creation-time `premise_value_snapshots[aid]`—even when `required_atom_values`
+         was provided OR when `atom.value` stayed identical under a proposition rewrite!
+         Any unverified mutation deterministically fails closed (`B_h = 0`, `needs_reverification = True`).
+      4. For non-derived single-atom hyperedges whose shared target node has multiple OR groups,
+         a narrowed atom's hyperedge also fails closed if its snapshot diverged so sibling OR
+         support groups are never corrupted in place!
     """
     if not hedge.entailment_passed or not hedge.premise_atom_ids:
         hedge.qualified_bit = 0
@@ -57,13 +62,14 @@ def evaluate_hyperedge(bank: DUDHGBank, hedge: SupportHyperedge) -> int:
 
     target = bank.nodes.get(hedge.target_node_id)
     is_derived = bool((target and target.derived) or len(hedge.premise_atom_ids) >= 2)
+    is_shared_or_node = len(bank.node_to_hyperedges.get(hedge.target_node_id, [])) > 1
 
     for aid in hedge.premise_atom_ids:
         atom = bank.atoms.get(aid)
         if atom is None:
             hedge.qualified_bit = 0
             return 0
-        if atom.status in ("revoked", "superseded"):
+        if atom.status != "active":
             hedge.qualified_bit = 0
             return 0
 
@@ -74,11 +80,10 @@ def evaluate_hyperedge(bank: DUDHGBank, hedge: SupportHyperedge) -> int:
                 hedge.qualified_bit = 0
                 hedge.needs_reverification = True
                 return 0
-            continue
 
-        # 2. Fail-closed snapshot check for derived hyperedges when explicit predicate was omitted
-        if is_derived:
-            cur_fp = normalize_key(atom.value or atom.proposition)
+        # 2. Composite snapshot check (catches same-value proposition rewrites AND omitted predicates!)
+        if is_derived or is_shared_or_node:
+            cur_fp = atom_premise_fingerprint(atom)
             snap = hedge.premise_value_snapshots.get(aid)
             if snap is not None and snap != cur_fp:
                 hedge.qualified_bit = 0
@@ -186,18 +191,24 @@ def narrow_atom_condition(
 ) -> MaintenanceReport:
     """Partial-domain narrowing (e.g., S18 narrows 'intranet_only' -> 'intranet_plus_approved_api_p').
 
-    Guarantees:
-      1. The atom itself stays active with updated value/proposition and `narrowed=True`
+    Guarantees (v3.3):
+      1. NEVER resurrects a `revoked` or `superseded` atom (returns early with `skipped_inactive_atoms`).
+      2. Active atom stays active with updated value/proposition and `narrowed=True`
          (so L0 rendering NEVER leaks the stale pre-narrowing raw sentence into Reader!).
-      2. Single-atom non-derived promoted nodes backed solely by this atom synchronize
-         to the narrowed value/proposition and refresh their snapshot.
-      3. Derived hyperedges depending on this atom fail closed (`B_h = 0`) even when
-         `required_atom_values` was omitted, unless `reverify_fn` explicitly re-certifies
-         entailment under the narrowed premise!
+      3. Single-atom non-derived promoted nodes backed SOLELY by this atom (only 1 incoming hyperedge)
+         synchronize to the narrowed value/proposition and refresh their composite snapshot.
+         If a non-derived node is shared by multiple OR support groups (`len(hids) > 1`), it is NOT
+         mutated in place—instead this atom's hyperedge fails closed while intact OR siblings survive!
+      4. Derived hyperedges depending on this atom fail closed (`B_h = 0`) on ANY value or proposition
+         rewrite (even same-value rewrites!), unless `reverify_fn` explicitly re-certifies entailment.
     """
     atom = bank.atoms.get(atom_id)
     if atom is None:
         return MaintenanceReport()
+    # Anti-resurrection guard: NEVER turn a revoked/superseded atom back to active via NARROWS!
+    if atom.status != "active":
+        return MaintenanceReport(skipped_inactive_atoms=[atom_id])
+
     if not atom.original_proposition:
         atom.original_proposition = atom.proposition
     atom.value = new_value
@@ -207,13 +218,17 @@ def narrow_atom_condition(
     atom.overridden_by = by_source_id
     atom.override_reason = reason
 
-    new_fp = normalize_key(new_value or new_proposition)
+    new_fp = atom_premise_fingerprint(atom)
     reverified: list[str] = []
 
     for hid in sorted(bank.atom_to_hyperedges.get(atom_id, set())):
         hedge = bank.hyperedges[hid]
         node = bank.nodes.get(hedge.target_node_id)
-        if node and not node.derived and hedge.premise_atom_ids == [atom_id]:
+        incoming_hids = bank.node_to_hyperedges.get(hedge.target_node_id, [])
+        is_sole_single_atom_node = bool(
+            node and not node.derived and hedge.premise_atom_ids == [atom_id] and len(incoming_hids) == 1
+        )
+        if is_sole_single_atom_node and node is not None:
             node.value = new_value
             node.proposition = new_proposition
             node.version += 1
@@ -221,7 +236,7 @@ def narrow_atom_condition(
             if atom_id in hedge.required_atom_values:
                 hedge.required_atom_values[atom_id] = new_value
         elif reverify_fn is not None:
-            # Optional re-verification hook for derived hyperedges under partial narrowing
+            # Optional re-verification hook for derived or multi-OR hyperedges under partial narrowing
             if reverify_fn(bank, hedge, atom):
                 hedge.premise_value_snapshots[atom_id] = new_fp
                 if atom_id in hedge.required_atom_values:

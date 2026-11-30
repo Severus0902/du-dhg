@@ -30,6 +30,7 @@ from .schema import (
     ScopeEdge,
     StateEdge,
     SupportHyperedge,
+    atom_premise_fingerprint,
     canonicalize_slot,
     infer_topic_bucket,
 )

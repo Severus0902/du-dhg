@@ -58,8 +58,8 @@ class TestV32CodexAuditFixes(unittest.TestCase):
 
     def test_1_orthogonal_work_slots_never_false_conflict(self) -> None:
         # Codex caught: `上班时间` and `会议次数上限` collapsed into `work_efficiency` -> false CONFLICT!
-        self.assertEqual(canonicalize_slot("上班时间"), "work_hours")
-        self.assertEqual(canonicalize_slot("work_start_time"), "work_hours")
+        self.assertEqual(canonicalize_slot("上班时间"), "work_start_time")
+        self.assertEqual(canonicalize_slot("work_start_time"), "work_start_time")
         self.assertEqual(canonicalize_slot("会议次数上限"), "meeting_limit")
         self.assertEqual(canonicalize_slot("max_daily_meetings"), "meeting_limit")
         self.assertNotEqual(canonicalize_slot("上班时间"), canonicalize_slot("会议次数上限"))
@@ -299,10 +299,10 @@ class TestV32CodexAuditFixes(unittest.TestCase):
         net_aid = next(aid for aid in bank.atoms_by_source["S14"] if bank.atoms[aid].slot == "network_access")
         venue_aid = next(aid for aid in bank.atoms_by_source["S14"] if bank.atoms[aid].slot == "venue")
 
-        # Confirm snapshot was captured automatically even though required_atom_values was empty
+        # Confirm composite snapshot (value + proposition + scope) was captured automatically
         h_id = bank.node_to_hyperedges[derived_nid][0]
         self.assertEqual(bank.hyperedges[h_id].required_atom_values, {})
-        self.assertEqual(bank.hyperedges[h_id].premise_value_snapshots[net_aid], "intranet_only")
+        self.assertIn("v=intranet_only||p=", bank.hyperedges[h_id].premise_value_snapshots[net_aid])
 
         # Narrow net_aid -> derived hyperedge MUST fail closed (B_h=0, B_v=0, c(v)=0.0)!
         rep = narrow_atom_condition(
@@ -450,6 +450,7 @@ class TestV32CodexAuditFixes(unittest.TestCase):
                 context_window=8192,
                 max_gen_tokens=256,
                 strict_token_check=True,
+                allow_diagnostic_overrides=True,
             )
             self.assertEqual(summary["n_cases"], 1)
             for arm in ("query_only", "full_context", "bm25_rag", "raw_rag", "3b_group", "arm_4_graph"):
@@ -457,7 +458,7 @@ class TestV32CodexAuditFixes(unittest.TestCase):
                 self.assertTrue((out_dir / f"predictions_{arm}.jsonl").exists())
                 self.assertIsNotNone(summary["arms"][arm]["mcq_accuracy"])
                 self.assertEqual(summary["arms"][arm]["truncation_violations"], 0)
-            # True same-pool guarantee: 3b_group and arm_4_graph share identical bank fingerprint
+            # True same-pool guarantee verified by real content hash + identical seeds!
             self.assertTrue(summary["arms"]["3b_group"]["same_pool_verified"])
             self.assertTrue(summary["arms"]["arm_4_graph"]["same_pool_verified"])
 
@@ -474,6 +475,7 @@ class TestV32CodexAuditFixes(unittest.TestCase):
                     context_window=30,
                     max_gen_tokens=20,
                     strict_token_check=True,
+                    allow_diagnostic_overrides=True,
                 )
 
 

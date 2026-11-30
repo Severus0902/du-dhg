@@ -10,12 +10,15 @@ right above the user's question so even 8B readers accurately honor:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from .config import DUDHGConfig
 from .prompts import READER_ADJUDICATION_RULE
 from .retriever import RetrievalResult
 from .schema import DUDHGBank, raw_fact_spans
+
+TokenCountFn = Callable[[str], int]
 
 
 def resolve_non_collateral_unit_text(bank: DUDHGBank, source_id: str) -> tuple[str, bool]:
@@ -66,6 +69,7 @@ class DecisionBriefingAssembler:
         *,
         include_briefing: bool = True,
         include_reader_rule: bool = True,
+        token_count_fn: TokenCountFn | None = None,
     ) -> dict[str, Any]:
         selected_blocks: list[dict[str, Any]] = []
         brief_withdrawn: list[str] = []
@@ -196,24 +200,42 @@ class DecisionBriefingAssembler:
         tail_str = "\n\n".join(tail_parts)
 
         history_header = "=== Retrieved Evidence History ===\n"
-        history_budget = max(0, self.cfg.max_context_chars - len(tail_str) - len(history_header) - 4)
         packed_blocks: list[str] = []
         packed_sids: list[str] = []
-        used_hist = 0
-        for b in selected_blocks:
-            b_txt = b["text"]
-            sep = 7 if packed_blocks else 0  # len("\n\n---\n\n")
-            if used_hist + sep + len(b_txt) <= history_budget:
-                packed_blocks.append(b_txt)
-                packed_sids.append(b["source_id"])
-                used_hist += sep + len(b_txt)
-            else:
-                remain = history_budget - used_hist - sep
-                if remain >= 260:
-                    packed_blocks.append(b_txt[: remain - 3].rstrip() + "...")
+
+        if self.cfg.max_context_tokens is not None and token_count_fn is not None:
+            # Real token-budget packing (e.g., 1.5K / 3K / 6K operating points) on clean block boundaries,
+            # always reserving full space for tail Decision Briefing + Adjudication Protocol FIRST!
+            tok_budget = self.cfg.max_context_tokens
+            base_tail_tokens = token_count_fn("\n\n".join([history_header] + tail_parts))
+            rem_tok_budget = max(0, tok_budget - base_tail_tokens)
+            used_toks = 0
+            for b in selected_blocks:
+                b_txt = b["text"]
+                b_toks = token_count_fn(b_txt)
+                if used_toks + b_toks <= rem_tok_budget:
+                    packed_blocks.append(b_txt)
                     packed_sids.append(b["source_id"])
-                    used_hist += sep + len(packed_blocks[-1])
-                break
+                    used_toks += b_toks
+                else:
+                    break
+        else:
+            history_budget = max(0, self.cfg.max_context_chars - len(tail_str) - len(history_header) - 4)
+            used_hist = 0
+            for b in selected_blocks:
+                b_txt = b["text"]
+                sep = 7 if packed_blocks else 0  # len("\n\n---\n\n")
+                if used_hist + sep + len(b_txt) <= history_budget:
+                    packed_blocks.append(b_txt)
+                    packed_sids.append(b["source_id"])
+                    used_hist += sep + len(b_txt)
+                else:
+                    remain = history_budget - used_hist - sep
+                    if remain >= 260:
+                        packed_blocks.append(b_txt[: remain - 3].rstrip() + "...")
+                        packed_sids.append(b["source_id"])
+                        used_hist += sep + len(packed_blocks[-1])
+                    break
 
         history_str = (
             history_header + "\n\n---\n\n".join(packed_blocks)

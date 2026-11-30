@@ -16,6 +16,8 @@ Layers:
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import threading
 import unicodedata
@@ -55,16 +57,21 @@ def normalize_key(text: str) -> str:
     return s
 
 
-# Strict functional-attribute synonym table: merges ONLY true lexical/bilingual aliases
-# of the SAME single-valued comparison slot (never collapses orthogonal facets such as
-# `work_hours` vs `meeting_limit` into one coarse topic bucket!).
+# Strict bijective single-valued functional-attribute synonym table:
+# Merges ONLY exact lexical/bilingual synonyms of the SAME single-valued comparison slot.
+# Orthogonal attributes (e.g., `上班时间` vs `下班时间` vs `会议次数上限`; `入睡时间` vs `起床时间`)
+# are strictly separate slots so coexisting constraints NEVER falsely conflict!
 _FUNCTIONAL_SLOT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("work_hours", ("work_hours", "working_hours", "work_start_time", "start_time", "office_hours", "上班时间", "工作时间", "工作时段")),
+    ("work_start_time", ("work_start_time", "start_time", "上班时间", "开工时间")),
+    ("work_end_time", ("work_end_time", "off_work_time", "下班时间")),
+    ("work_hours", ("work_hours", "working_hours", "office_hours", "工作时间", "工作时段")),
     ("meeting_limit", ("meeting_limit", "meeting_cap", "max_meetings", "max_daily_meetings", "daily_meeting_limit", "会议次数上限", "每日会议上限", "会议上限")),
-    ("sleep_schedule", ("sleep_schedule", "bedtime", "sleep_time", "wake_time", "睡眠时间", "就寝时间", "作息时间")),
+    ("bedtime", ("bedtime", "sleep_time", "sleep_start", "lights_out", "入睡时间", "就寝时间", "睡觉时间")),
+    ("wake_time", ("wake_time", "wakeup_time", "wake_up_time", "get_up_time", "起床时间", "醒来时间")),
+    ("sleep_duration", ("sleep_duration", "sleep_hours", "睡眠时长")),
     ("hotel_choice", ("hotel_choice", "hotel_preference", "lodging_choice", "accommodation_choice", "酒店选择", "酒店偏好", "住宿偏好")),
     ("budget_limit", ("budget_limit", "budget_cap", "spending_limit", "cost_limit", "预算上限", "消费上限", "开销上限")),
-    ("dietary_restriction", ("dietary_restriction", "food_allergy", "allergy_restriction", "diet_restriction", "饮食禁忌", "食物过敏", "忌口")),
+    ("dietary_restriction", ("dietary_restriction", "diet_restriction", "饮食禁忌", "忌口")),
     ("beverage_preference", ("beverage_preference", "coffee_preference", "drink_preference", "饮品偏好", "咖啡偏好")),
     ("home_decor_palette", ("home_decor_palette", "decor_color", "home_decor_color", "color_palette", "家居配色", "装修色调")),
     ("summary_format", ("summary_format", "report_format", "汇报格式", "摘要格式")),
@@ -144,6 +151,19 @@ def canonicalize_slot(raw_slot: str, *, entity: str = "", proposition: str = "")
     if ns_snake in _ALIAS_TO_CANONICAL_SLOT:
         return _ALIAS_TO_CANONICAL_SLOT[ns_snake]
     return ns_snake if ns.isascii() else ns
+
+
+def atom_premise_fingerprint(atom: "AtomicFact") -> str:
+    """Composite fingerprint over value, proposition, and scope.
+
+    Guarantees that even a same-value proposition rewrite during partial narrowing
+    changes the fingerprint and deterministically fails-closed derived hyperedges!
+    """
+    scope_part = "|".join(
+        f"{normalize_key(k)}={normalize_key(v)}"
+        for k, v in sorted((atom.scope or {}).items())
+    )
+    return f"v={normalize_key(atom.value)}||p={normalize_key(atom.proposition)}||s={scope_part}"
 
 
 def is_valid_anchor(anchor: str) -> bool:
@@ -489,12 +509,11 @@ class DUDHGBank:
                 bucket.append(node.node_id)
 
     def add_hyperedge(self, hedge: SupportHyperedge) -> None:
-        # Automatically capture creation-time premise snapshots so derived hyperedges
-        # fail closed upon premise narrowing even if `required_atom_values` was omitted.
+        # Automatically capture creation-time composite premise fingerprints (value + proposition + scope)
+        # so derived hyperedges fail closed upon ANY premise narrowing—even same-value rewrites!
         for aid in hedge.premise_atom_ids:
             if aid not in hedge.premise_value_snapshots and aid in self.atoms:
-                a = self.atoms[aid]
-                hedge.premise_value_snapshots[aid] = normalize_key(a.value or a.proposition)
+                hedge.premise_value_snapshots[aid] = atom_premise_fingerprint(self.atoms[aid])
         self.hyperedges[hedge.edge_id] = hedge
         self.node_to_hyperedges.setdefault(hedge.target_node_id, []).append(hedge.edge_id)
         for aid in hedge.premise_atom_ids:
@@ -541,9 +560,14 @@ class DUDHGBank:
                         sids.append(atom.source_id)
         return sids
 
+    def content_hash(self) -> str:
+        """Deterministic SHA-256 hash over full bank state (proves byte-identical pool sharing)."""
+        canonical = json.dumps(self.to_dict(include_vecs=False), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
     def to_dict(self, include_vecs: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "version": "du-dhg-v3.2",
+            "version": "du-dhg-v3.3",
             "domain": self.domain,
             "user_id": self.user_id,
             "raw_units": [u.to_dict() for u in self.raw_units],

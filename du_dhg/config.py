@@ -60,6 +60,7 @@ class DUDHGConfig:
     conflict_reserved_budget: int = 4     # reserved slots so CONFLICTED / unbound branches are never dropped
     final_top_k: int = 10
     max_context_chars: int = 12000
+    max_context_tokens: int | None = None  # Optional real token evidence budget (e.g. 1500 / 3000 / 6000)
 
     # --- Assemble-time Decision Briefing ---
     briefing_max_active: int = 6

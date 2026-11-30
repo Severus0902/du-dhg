@@ -63,11 +63,25 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], 
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _http_get_json(url: str, headers: dict[str, str], timeout: int) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 class VLLMClient:
-    """Round-robin OpenAI-compatible client across local vLLM servers (e.g. Qwen3-8B)."""
+    """Round-robin OpenAI-compatible client across local vLLM servers (e.g. Qwen3-8B).
+
+    Supports explicit `port` pinning so `/tokenize` precheck, `/v1/models` max_model_len
+    inspection, and `/v1/chat/completions` generation hit the EXACT same server instance.
+    """
 
     def __init__(self, cfg: DUDHGConfig):
         self.cfg = cfg
+        self._model_max_len_cache: dict[int, int | None] = {}
+
+    def pin_port(self) -> int:
+        return self._next_port()
 
     def _next_port(self) -> int:
         global _rr_idx
@@ -76,11 +90,36 @@ class VLLMClient:
             _rr_idx += 1
             return p
 
+    def get_model_max_len(self, *, port: int | None = None, timeout: int = 15) -> int | None:
+        """Query vLLM `/v1/models` to read the server's real `max_model_len`."""
+        p = port if port is not None else self._next_port()
+        if p in self._model_max_len_cache:
+            return self._model_max_len_cache[p]
+        try:
+            url = f"http://{self.cfg.vllm_host}:{p}/v1/models"
+            data = _http_get_json(url, {"Content-Type": "application/json"}, timeout)
+            items = data.get("data") or []
+            chosen: int | None = None
+            for m in items:
+                if isinstance(m, dict):
+                    ml = m.get("max_model_len")
+                    if ml is not None:
+                        if m.get("id") == self.cfg.vllm_model or chosen is None:
+                            chosen = int(ml)
+                            if m.get("id") == self.cfg.vllm_model:
+                                break
+            self._model_max_len_cache[p] = chosen
+            return chosen
+        except Exception:
+            return None
+
     def count_tokens(
         self,
         prompt: str,
         *,
         system: str | None = None,
+        port: int | None = None,
+        strict: bool = False,
         timeout: int = 30,
     ) -> int | None:
         """Query vLLM `/tokenize` endpoint for exact prompt token verification (prevents silent truncation)."""
@@ -95,15 +134,19 @@ class VLLMClient:
             "chat_template_kwargs": {"enable_thinking": self.cfg.enable_thinking},
         }
         headers = {"Content-Type": "application/json"}
-        port = self._next_port()
+        p = port if port is not None else self._next_port()
         try:
-            url = f"http://{self.cfg.vllm_host}:{port}/tokenize"
+            url = f"http://{self.cfg.vllm_host}:{p}/tokenize"
             data = _http_post_json(url, body, headers, timeout)
-            if "count" in data:
+            if "count" in data and data["count"] is not None:
                 return int(data["count"])
             if isinstance(data.get("tokens"), list):
                 return len(data["tokens"])
-        except Exception:
+            if strict:
+                raise RuntimeError(f"vLLM /tokenize returned unexpected payload on port {p}: {list(data.keys())}")
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"vLLM /tokenize failed on port {p}: {exc}") from exc
             return None
         return None
 
@@ -116,6 +159,7 @@ class VLLMClient:
         max_tokens: int = 900,
         repetition_penalty: float = 1.08,
         json_mode: bool = False,
+        port: int | None = None,
         timeout: int = 180,
     ) -> tuple[str, str, dict[str, int]]:
         msgs = []
@@ -136,17 +180,20 @@ class VLLMClient:
         headers = {"Content-Type": "application/json"}
         last_err: Exception | None = None
         for attempt in range(5):
-            port = self._next_port()
+            p = port if port is not None else self._next_port()
             try:
-                url = f"http://{self.cfg.vllm_host}:{port}/v1/chat/completions"
+                url = f"http://{self.cfg.vllm_host}:{p}/v1/chat/completions"
                 data = _http_post_json(url, body, headers, timeout)
                 ch = data["choices"][0]
-                raw_usage = data.get("usage") or {}
-                usage = {
-                    "prompt_tokens": int(raw_usage.get("prompt_tokens", 0)),
-                    "completion_tokens": int(raw_usage.get("completion_tokens", 0)),
-                    "total_tokens": int(raw_usage.get("total_tokens", 0)),
-                }
+                raw_usage = data.get("usage")
+                usage: dict[str, int] = {}
+                if isinstance(raw_usage, dict):
+                    if raw_usage.get("prompt_tokens") is not None:
+                        usage["prompt_tokens"] = int(raw_usage["prompt_tokens"])
+                    if raw_usage.get("completion_tokens") is not None:
+                        usage["completion_tokens"] = int(raw_usage["completion_tokens"])
+                    if raw_usage.get("total_tokens") is not None:
+                        usage["total_tokens"] = int(raw_usage["total_tokens"])
                 return ch["message"]["content"].strip(), ch.get("finish_reason", "stop"), usage
             except Exception as exc:
                 last_err = exc
@@ -217,12 +264,15 @@ class OpenAIChatClient:
             try:
                 data = _http_post_json(url, body, headers, timeout)
                 ch = data["choices"][0]
-                raw_usage = data.get("usage") or {}
-                usage = {
-                    "prompt_tokens": int(raw_usage.get("prompt_tokens", 0)),
-                    "completion_tokens": int(raw_usage.get("completion_tokens", 0)),
-                    "total_tokens": int(raw_usage.get("total_tokens", 0)),
-                }
+                raw_usage = data.get("usage")
+                usage: dict[str, int] = {}
+                if isinstance(raw_usage, dict):
+                    if raw_usage.get("prompt_tokens") is not None:
+                        usage["prompt_tokens"] = int(raw_usage["prompt_tokens"])
+                    if raw_usage.get("completion_tokens") is not None:
+                        usage["completion_tokens"] = int(raw_usage["completion_tokens"])
+                    if raw_usage.get("total_tokens") is not None:
+                        usage["total_tokens"] = int(raw_usage["total_tokens"])
                 return ch["message"]["content"].strip(), ch.get("finish_reason", "stop"), usage
             except Exception as exc:
                 last_err = exc

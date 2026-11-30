@@ -172,7 +172,11 @@ def decide_node_pair_relation(
         return "KEEP_BOTH_UNKNOWN", node_old.node_id, node_new.node_id
 
     if rel == "SUBSUME":
-        if same_value:
+        if same_value or not has_comparable_values:
+            return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
+        # Anti-spurious-exception guard: the narrower child scope MUST have verbatim provenance!
+        child_node = node_new if direction == "a_subsumes_b" else node_old
+        if not child_node.scope_provenance:
             return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id
         if direction == "a_subsumes_b":
             # old is parent general rule, new is specific exception

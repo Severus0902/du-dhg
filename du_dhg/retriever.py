@@ -69,8 +69,17 @@ class DualChannelGraphRetriever:
         query_scope: dict[str, str] | None = None,
         arm: str = "arm_4_graph",
         explicit_temp_override_slots: set[str] | None = None,
+        adjudicate_mode: str = "shared_pairwise",
     ) -> RetrievalResult:
-        """Run end-to-end read-time retrieval & adjudication under the chosen arm."""
+        """Run end-to-end read-time retrieval & adjudication under the chosen arm.
+
+        `adjudicate_mode`:
+          - `"shared_pairwise"` (default): BOTH `3b_group` and `arm_4_graph` pass `scope_edges=None`
+            to `ScopeAdjudicator` so BOTH arms run the exact identical adjudication code over their
+            expanded candidate set—isolating pure graph expansion topology as the ONLY variable!
+          - `"graph_edges"`: `arm_4_graph` uses pre-indexed `bank.scope_edges` while `3b_group`
+            uses `scope_edges=None`.
+        """
         if arm not in ("raw_rag", "3b_group", "arm_4_graph"):
             raise ValueError(f"Unsupported arm={arm!r}; expected 'raw_rag', '3b_group', or 'arm_4_graph'")
         q_scope = dict(query_scope or {})
@@ -163,14 +172,15 @@ class DualChannelGraphRetriever:
         candidate_nodes = [bank.nodes[nid] for nid in pool_ids if nid in bank.nodes]
 
         # Step 4: Shared 3-State ScopeMatch + Conflict-First Adjudication
-        # `3b_group` passes `scope_edges=None` (pure flat control: computes exact pairwise scope
-        # adjudication on-the-fly over its own expanded candidates with ZERO graph edge lookup);
-        # `arm_4_graph` uses the pre-indexed `bank.scope_edges`.
+        # Under default `adjudicate_mode="shared_pairwise"`, BOTH `3b_group` and `arm_4_graph`
+        # run the exact same pairwise ScopeAdjudicator code over `candidate_nodes` so pure
+        # read-time expansion topology is isolated without any adjudicator confound!
+        use_preindexed = (arm == "arm_4_graph") and (adjudicate_mode == "graph_edges")
         adjudication = self.adjudicator.adjudicate(
             candidate_nodes,
             query_scope=q_scope,
             query_text=query,
-            scope_edges=None if arm == "3b_group" else bank.scope_edges,
+            scope_edges=bank.scope_edges if use_preindexed else None,
             explicit_temp_override_slots=explicit_temp_override_slots,
         )
         # Re-rank adjudicated active lists by query relevance FIRST (tie-broken by support_score c(v)),
@@ -281,7 +291,12 @@ class DualChannelGraphRetriever:
 
         expanded: list[str] = []
         truncated = False
-        # Fill conflict/branch reserved slots first, then remaining budget
+        # Strictly enforce `cfg.conflict_reserved_budget`: priority peers (CONFLICT / DISJOINT / SUBSUME)
+        # get first claim up to full `budget`; non-priority `OVERLAP_COEXIST` peers may occupy at most
+        # `max(0, budget - reserved)` slots so priority capacity is explicitly enforced.
+        reserved = min(budget, max(0, self.cfg.conflict_reserved_budget))
+        normal_cap = max(0, budget - reserved)
+
         for pid in priority_peers:
             if len(expanded) >= budget:
                 truncated = True
@@ -289,13 +304,15 @@ class DualChannelGraphRetriever:
             seen.add(pid)
             expanded.append(pid)
 
+        normal_added = 0
         for pid in normal_peers:
             if pid in seen:
                 continue
-            if len(expanded) >= budget:
+            if len(expanded) >= budget or normal_added >= normal_cap:
                 truncated = True
                 break
             seen.add(pid)
             expanded.append(pid)
+            normal_added += 1
 
         return expanded, ops, truncated

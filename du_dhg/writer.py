@@ -312,16 +312,21 @@ class DUDHGWriter:
                     created_nodes.append(node)
 
         # Step 6: Mode A — Bounded seed-fixed 1-2 hop pre-write bridging (<= K_r + K_r^2)
+        # Share a single per-unit verification counter across ALL seeds in this unit!
         derived_nodes: list[ConditionalNode] = []
         if self.cfg.bridge_enabled:
+            unit_verifies = [0]
             for seed_atom in created_atoms:
                 if seed_atom.is_withdrawal or seed_atom.owner != "self":
                     continue
+                if unit_verifies[0] >= self.cfg.bridge_global_verify_cap:
+                    break
                 derived_nodes.extend(
                     self._bounded_bridge_from_seed(
                         bank,
                         seed_atom,
                         verifier_fn=bridge_verifier_fn,
+                        unit_verify_counter=unit_verifies,
                     )
                 )
 
@@ -418,6 +423,8 @@ class DUDHGWriter:
 
             # Handle NARROWS (partial-domain narrowing, e.g. S18 narrows S14 intranet -> intranet + API P)
             if rel == "NARROWS" and taid and taid in bank.atoms:
+                if bank.atoms[taid].status != "active":
+                    continue
                 new_val = str(ed.get("new_value", "")).strip() or bank.atoms[taid].value
                 new_prop = str(ed.get("new_proposition", "")).strip() or bank.atoms[taid].proposition
                 rep = narrow_atom_condition(
@@ -744,16 +751,17 @@ class DUDHGWriter:
         seed_atom: AtomicFact,
         *,
         verifier_fn: Callable[[AtomicFact, list[AtomicFact], list[str]], dict[str, Any] | None] | None = None,
+        unit_verify_counter: list[int] | None = None,
     ) -> list[ConditionalNode]:
         candidates = self.discover_bounded_candidates(bank, seed_atom)
         bank.stats["bridge_candidates_generated"] += len(candidates)
 
         derived: list[ConditionalNode] = []
-        verifies = 0
+        counter = unit_verify_counter if unit_verify_counter is not None else [0]
         for partners, path_ids in candidates:
-            if verifies >= self.cfg.bridge_global_verify_cap:
+            if counter[0] >= self.cfg.bridge_global_verify_cap:
                 break
-            verifies += 1
+            counter[0] += 1
             bank.stats["bridge_candidates_verified"] += 1
 
             if verifier_fn is not None:
@@ -767,10 +775,16 @@ class DUDHGWriter:
             if conf < self.cfg.bridge_min_support_conf:
                 continue
 
-            premise_ids = [
-                pid for pid in (verdict.get("logical_premise_ids") or path_ids)
-                if pid in bank.atoms and bank.atoms[pid].status == "active"
-            ]
+            # Restrict logical premises strictly to deduplicated atoms actually shown to the verifier!
+            allowed_ids = {seed_atom.atom_id} | {p.atom_id for p in partners}
+            raw_pids = verdict.get("logical_premise_ids") or path_ids
+            premise_ids = list(
+                dict.fromkeys(
+                    pid
+                    for pid in raw_pids
+                    if pid in allowed_ids and pid in bank.atoms and bank.atoms[pid].status == "active"
+                )
+            )
             if len(premise_ids) < 2:
                 continue
 
