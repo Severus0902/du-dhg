@@ -35,6 +35,7 @@ from .schema import (
     ScopeEdge,
     StateEdge,
     SupportHyperedge,
+    canonicalize_slot,
     is_same_as_speaker,
     is_valid_anchor,
     normalize_key,
@@ -252,6 +253,8 @@ class DUDHGWriter:
             anchors = [str(x).strip() for x in (a_dict.get("anchors") or []) if is_valid_anchor(str(x))]
             triggers = [str(t).strip()[:120] for t in (a_dict.get("triggers") or []) if str(t).strip()][:3]
 
+            entity_val = str(a_dict.get("entity", "")).strip()[:80]
+            slot_val = canonicalize_slot(str(a_dict.get("slot", "")).strip()[:80], entity=entity_val, proposition=prop)
             atom = AtomicFact(
                 atom_id=bank.next_atom_id(),
                 source_id=sid,
@@ -260,8 +263,8 @@ class DUDHGWriter:
                 owner_name=owner_name,
                 interaction_type=itype,
                 rule_kind=rule_kind,
-                entity=str(a_dict.get("entity", "")).strip()[:80],
-                slot=str(a_dict.get("slot", "")).strip()[:80],
+                entity=entity_val,
+                slot=slot_val,
                 value=str(a_dict.get("value", "")).strip()[:120],
                 scope=scope,
                 scope_provenance=str(a_dict.get("scope_provenance", "")).strip()[:200],

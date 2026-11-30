@@ -131,14 +131,14 @@ class DecisionBriefingAssembler:
 
         if adj.active_hard:
             lines = [
-                f"- [{n.node_id} | score={n.support_score:.2f} | src={','.join(bank.source_ids_for_node(n.node_id))}] {n.proposition}"
+                f"- [{n.node_id} | score={n.support_score:.2f} | src={','.join(bank.source_ids_for_node(n.node_id)[:4])}] {n.proposition[:160]}"
                 for n in adj.active_hard[: self.cfg.briefing_max_active]
             ]
             brief_sections.append("Active Hard Constraints (MUST SATISFY):\n" + "\n".join(lines))
 
         if adj.active_soft:
             lines = [
-                f"- [{n.node_id} | score={n.support_score:.2f} | src={','.join(bank.source_ids_for_node(n.node_id))}] {n.proposition}"
+                f"- [{n.node_id} | score={n.support_score:.2f} | src={','.join(bank.source_ids_for_node(n.node_id)[:4])}] {n.proposition[:160]}"
                 for n in adj.active_soft[: self.cfg.briefing_max_active]
             ]
             brief_sections.append("Active User Preferences (Verified Self):\n" + "\n".join(lines))

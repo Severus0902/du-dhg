@@ -55,6 +55,44 @@ def normalize_key(text: str) -> str:
     return s
 
 
+# Controlled macro-slot mapping to prevent free-form LLM slot drift from fragmenting ScopeEdges
+_MACRO_SLOT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("inventory_ops", ("inventory", "warehouse", "stock", "盘点", "仓库", "库存", "物流", "标签")),
+    ("work_efficiency", ("work", "efficiency", "time_manage", "schedule", "routine", "pomodoro", "focus", "document", "task", "工作", "效率", "时间", "日程", "文档", "作息", "专注", "加班")),
+    ("health_medical", ("health", "medical", "sleep", "pain", "stomach", "blood_pressure", "exercise", "injury", "wrist", "therapy", "stress", "eye", "健康", "医疗", "胃", "血压", "睡眠", "运动", "久坐", "颈", "肩", "腰", "压力")),
+    ("diet_nutrition", ("diet", "food", "meal", "coffee", "dessert", "eat", "drink", "nutrition", "饮食", "餐", "吃", "喝", "咖啡", "外卖", "营养")),
+    ("finance_budget", ("finance", "saving", "budget", "expense", "spending", "money", "cost", "储蓄", "开销", "消费", "预算", "记账", "理财", "经济")),
+    ("family_parenting", ("family", "parent", "child", "kid", "daughter", "son", "spouse", "wife", "husband", "亲子", "孩子", "女儿", "儿子", "家庭", "父母", "配偶", "陪伴")),
+    ("travel_hotel", ("hotel", "travel", "trip", "flight", "commute", "酒店", "出差", "旅行", "行程")),
+    ("home_living", ("home", "decor", "living_room", "furniture", "apartment", "garden", "家居", "装修", "房间")),
+    ("leisure_entertainment", ("music", "playlist", "sport", "hiking", "movie", "book", "hobby", "comedy", "音乐", "歌单", "徒步", "电影", "娱乐")),
+)
+
+
+def canonicalize_slot(raw_slot: str, *, entity: str = "", proposition: str = "") -> str:
+    """Map free-form LLM slot names onto stable macro-slots while preserving explicit structured slots."""
+    ns = normalize_key(raw_slot)
+    # Preserve explicit fine-grained schema slots used in exact task specs (e.g., venue, network_access, code_policy)
+    exact_keep = {
+        "venue", "network_access", "demo_system", "external_dependency", "offline_fallback",
+        "api_p_offline_fallback", "audit_offline", "hotel_choice", "code_policy", "summary_format",
+        "log_attachment", "language", "release_window", "seat", "withdrawal",
+    }
+    if ns in exact_keep or ns.startswith("aux_slot_"):
+        return ns
+    haystack = f"{ns} {normalize_key(entity)}".strip()
+    for macro, keywords in _MACRO_SLOT_RULES:
+        if any(kw in haystack for kw in keywords):
+            return macro
+    if ns:
+        return ns
+    prop_norm = normalize_key(proposition)
+    for macro, keywords in _MACRO_SLOT_RULES:
+        if any(kw in prop_norm for kw in keywords):
+            return macro
+    return "general"
+
+
 def is_valid_anchor(anchor: str) -> bool:
     """Reject empty, single-char ASCII, or overly generic words as projection anchors."""
     norm = normalize_key(anchor)

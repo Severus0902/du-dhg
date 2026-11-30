@@ -27,7 +27,7 @@ from du_dhg import (
     evaluate_hyperedge,
     recompute_node,
 )
-from du_dhg.schema import normalize_key
+from du_dhg.schema import canonicalize_slot, normalize_key
 
 BASE_DIR = Path("/Users/weixirun/Downloads/memory/du-dhg")
 DATA_DIR = BASE_DIR / "pilot_data"
@@ -159,14 +159,17 @@ def _build_bank_from_writer_json(
                 dscope = {"context": raw_dscope.strip()[:80]}
             else:
                 dscope = {}
+            d_entity = str(dc.get("entity", "")).strip()[:80]
+            d_prop = str(dc["proposition"]).strip()[:350]
+            d_slot = canonicalize_slot(str(dc.get("slot", "derived_requirement")).strip()[:80], entity=d_entity, proposition=d_prop)
             node = ConditionalNode(
                 node_id=bank.next_node_id(),
-                proposition=str(dc["proposition"]).strip()[:350],
+                proposition=d_prop,
                 rule_kind=str(dc.get("rule_kind", "hard_constraint")),
                 owner="self",
                 owner_name=speaker_name,
-                entity=str(dc.get("entity", "")).strip()[:80],
-                slot=str(dc.get("slot", "derived_requirement")).strip()[:80],
+                entity=d_entity,
+                slot=d_slot,
                 value=str(dc.get("value", "")).strip()[:120],
                 scope=dscope,
                 scope_provenance=str(dc.get("scope_provenance", ""))[:200],

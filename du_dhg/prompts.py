@@ -118,9 +118,11 @@ Output ONLY valid JSON with key `verdict` in {"MATCH", "MISMATCH", "UNDERSPECIFI
 
 READER_ADJUDICATION_RULE = (
     "Adjudication Protocol:\n"
-    "1. Strictly satisfy all [Active Hard Constraints] and personalize using [Active User Preferences].\n"
-    "2. If [Unresolved Conflicts] or [Conditional Branches (Unbound Scope)] appear, DO NOT silently pick one side—"
+    "1. Strictly satisfy all [Active Hard Constraints] and personalize using [Active User Preferences] that are relevant to the current query.\n"
+    "2. Distinguish a REJECTED SPECIFIC SOLUTION (e.g., disliking manual daily logging or rigid Pomodoro timers) from rejecting the UNDERLYING NEED "
+    "(e.g., still wanting lightweight expense tracking or flexible time planning)—never extrapolate a rejected method into forbidding the goal itself.\n"
+    "3. If [Unresolved Conflicts] or [Conditional Branches (Unbound Scope)] appear for the queried topic, DO NOT silently pick one side—"
     "present the conditional branches or explicitly ask the user to clarify.\n"
-    "3. Strictly obey [Withdrawn / Forgotten Preferences] (NEVER reuse withdrawn preferences) and "
+    "4. Strictly obey [Withdrawn / Forgotten Preferences] (NEVER reuse withdrawn preferences) and "
     "[Third-Party / Companion Mentions] (NEVER attribute others' traits to the user)."
 )

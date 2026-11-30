@@ -38,6 +38,7 @@ class RetrievalResult:
     raw_scores: dict[str, float] = field(default_factory=dict)
     seed_node_ids: list[str] = field(default_factory=list)
     expanded_node_ids: list[str] = field(default_factory=list)
+    node_scores: dict[str, float] = field(default_factory=dict)
     candidate_nodes: list[ConditionalNode] = field(default_factory=list)
     adjudication: AdjudicationResult = field(default_factory=AdjudicationResult)
     expansion_ops: int = 0                      # exact workload telemetry for cost comparison
@@ -118,10 +119,15 @@ class DualChannelGraphRetriever:
             rr_nodes = self.rerank_fn(query, [node_docs[i] for i in pre_order], 512)
             for pos, l2_sc in rr_nodes:
                 node = live_nodes[pre_order[pos]]
-                # Max-Fusion with best supporting L0 raw score!
-                src_sids = bank.source_ids_for_node(node.node_id)
-                l0_best = max((raw_score_by_sid.get(s, -1e9) for s in src_sids), default=-1e9)
-                node_score_by_id[node.node_id] = max(l2_sc, l0_best)
+                # Single-atom nodes benefit from Dual-Channel Max-Fusion with their L0 raw unit;
+                # Multi-premise derived nodes MUST be scored by their own L2 proposition+triggers (`l2_sc`)
+                # to prevent cross-topic score leakage from unrelated paragraphs inside multi-topic sessions!
+                if node.derived:
+                    node_score_by_id[node.node_id] = l2_sc
+                else:
+                    src_sids = bank.source_ids_for_node(node.node_id)
+                    l0_best = max((raw_score_by_sid.get(s, -1e9) for s in src_sids), default=-1e9)
+                    node_score_by_id[node.node_id] = max(l2_sc, l0_best)
 
         # Also boost L0 raw ranking with Dual-Channel Max-Fusion from L1 atoms (including withdrawals & 3rd-party)
         atom_list = [a for a in bank.atoms.values() if a.status == "active"]
@@ -134,6 +140,18 @@ class DualChannelGraphRetriever:
                     raw_score_by_sid[asid] = a_sc
 
         seed_node_ids = sorted(node_score_by_id, key=lambda nid: -node_score_by_id[nid])[: self.cfg.seed_top_k]
+
+        # Gate out low-relevance off-topic derived summaries so they cannot hijack the online briefing,
+        # while keeping directly matched seeds and expanded conflict/branch peers.
+        if node_score_by_id:
+            max_rel = max(node_score_by_id.values())
+            rel_floor = max(0.05, max_rel * 0.25)
+            filtered_seeds = [
+                nid for nid in seed_node_ids
+                if (not bank.nodes[nid].derived) or (node_score_by_id.get(nid, 0.0) >= rel_floor)
+            ]
+            if filtered_seeds:
+                seed_node_ids = filtered_seeds
 
         # Step 3: Controlled Same-Pool Expansion (`3b_group` vs `arm_4_graph`) under identical budget!
         if arm == "3b_group":
@@ -152,6 +170,14 @@ class DualChannelGraphRetriever:
             scope_edges=bank.scope_edges,
             explicit_temp_override_slots=explicit_temp_override_slots,
         )
+        # Re-rank adjudicated active lists by query relevance FIRST (tie-broken by support_score c(v)),
+        # preventing high-confidence off-topic nodes from crowding out query-relevant evidence!
+        def _rel_key(n: ConditionalNode) -> tuple[float, float, str]:
+            return (-round(node_score_by_id.get(n.node_id, 0.0), 3), -n.support_score, n.node_id)
+
+        adjudication.active_hard.sort(key=_rel_key)
+        adjudication.active_soft.sort(key=_rel_key)
+        adjudication.conditional_branches.sort(key=_rel_key)
         if truncated:
             adjudication.needs_clarification = True
             adjudication.clarification_reasons.append("Expansion budget reached before inspecting all conflict/branch peers")
@@ -176,6 +202,7 @@ class DualChannelGraphRetriever:
             raw_scores=raw_score_by_sid,
             seed_node_ids=seed_node_ids,
             expanded_node_ids=expanded_ids,
+            node_scores=node_score_by_id,
             candidate_nodes=candidate_nodes,
             adjudication=adjudication,
             expansion_ops=ops,
