@@ -2,6 +2,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 outputs/
+pilot_data/
+pilot_outputs/
+pilot_outputs_*/
 *.egg-info/
 dist/
 build/

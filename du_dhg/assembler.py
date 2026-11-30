@@ -40,17 +40,18 @@ def resolve_non_collateral_unit_text(bank: DUDHGBank, source_id: str) -> tuple[s
 
     atoms = [bank.atoms[aid] for aid in atom_ids if aid in bank.atoms]
     active = [a for a in atoms if a.status == "active"]
-    has_mutated = any(a.narrowed or a.overridden_by for a in atoms)
-    if len(active) == len(atoms) and not has_mutated:
+    # Unified DU-DHG v4 L0 rendering invariant:
+    # Return verbatim L0 raw.text iff EVERY atom in this unit is active AND untouched (version == 1).
+    # If ANY atom was retracted or narrowed (version > 1), render ONLY surviving active atoms'
+    # latest propositions—guaranteeing zero collateral deletion AND zero stale raw text leakage!
+    if len(active) == len(atoms) and all(a.version == 1 and not a.narrowed for a in atoms):
         return raw.text, False
     if not active:
         return "", True
-    # Partial turn survival OR partial narrowing: NEVER emit stale pre-update raw.text;
-    # render ONLY the surviving active atomic facts with their current updated propositions!
     lines: list[str] = []
     for a in active:
-        if a.narrowed and a.overridden_by:
-            lines.append(f"{a.proposition} [updated by {a.overridden_by}]")
+        if (a.version > 1 or a.narrowed) and a.overridden_by:
+            lines.append(f"{a.proposition} [v{a.version}, updated by {a.overridden_by}]")
         else:
             lines.append(a.proposition)
     return "\n".join(lines), True

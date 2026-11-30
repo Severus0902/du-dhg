@@ -109,6 +109,87 @@ Output ONLY valid JSON:
 }"""
 
 
+SESSION_BATCH_WRITER_PROMPT = """You are a precise Session-Level Memory Graph Indexer (DU-DHG v4).
+Raw session turns/logs are archived permanently read-only (L0). Given ONE multi-turn session window
+(`U000, U001, ...`), extract ALL independent 7-field atomic facts (L1) and any explicit retraction/narrowing
+operations in a SINGLE structured JSON response (preserving cross-turn coreference and speaker ownership).
+
+RULES:
+1. Extract minimal, self-contained atoms (`owner` in {"self", "other"}, `kind` in {"hard_constraint", "soft_preference", "fact", "retraction"}).
+2. Attach every atom to its exact `raw_id` (e.g. "U003"). Split same-turn independent facts into separate atoms so later updates never collaterally delete siblings.
+3. Fill `scope` with compact key-value conditions ONLY when justified by a verbatim `scope_provenance` span in that turn; leave `{}` if global.
+4. Fill `anchors` with 1-4 specific entities/events/query cues (no generic stopwords).
+5. Emit `state_edges` (`REVOKES` for forget/withdrawal, `NARROWS` for partial-domain relaxation/update, `SUPERSEDES` for explicit same-scope override).
+
+Output ONLY valid JSON:
+{
+  "units": [
+    {
+      "raw_id": "U000",
+      "interaction_type": "user_self_sharing | user_editing_own_text | third_party_text_task | withdrawal_request | general_qa",
+      "atoms": [
+        {
+          "owner": "self | other",
+          "owner_name": "subject name",
+          "rule_kind": "hard_constraint | soft_preference | fact | retraction",
+          "entity": "canonical target entity",
+          "slot": "fine-grained attribute or empty",
+          "value": "concise normalized value",
+          "proposition": "one self-contained grounded sentence",
+          "scope": {},
+          "scope_provenance": "exact verbatim span or empty",
+          "anchors": ["specific_entity_or_cue"],
+          "confidence": 0.85,
+          "forbidden_scope": "explicit boundary if retraction or other-owned"
+        }
+      ],
+      "state_edges": [
+        {
+          "relation": "REVOKES | SUPERSEDES | NARROWS",
+          "target_source_id": "U000",
+          "target_atom_id": "A0001 or empty",
+          "new_value": "only for NARROWS",
+          "new_proposition": "only for NARROWS",
+          "reason": "short grounded reason"
+        }
+      ]
+    }
+  ]
+}"""
+
+
+SEMANTIC_SCOPE_COMPARATOR_PROMPT = """You are a strict Semantic Scope & Comparability Comparator for a defeasible memory graph (DU-DHG v4).
+Given two active rules (Rule A = older, Rule B = newer) belonging to the same owner, perform TWO steps:
+
+STEP 1 — COMPARABLE DIMENSION GATE:
+Decide whether Rule A and Rule B constrain the EXACT SAME specific decision dimension with alternative or conflicting choices.
+- Examples of ORTHOGONAL (NOT comparable -> output `comparable: false, relation: "ORTHOGONAL"`):
+  * "Bedtime is 22:00" vs "Wake-up time is 07:00"
+  * "Work starts at 09:30" vs "At most 2 meetings per day"
+  * "Prefers oat latte" vs "Allergic to shellfish"
+- Examples of COMPARABLE (`comparable: true`):
+  * "Work starts at 09:30" vs "Work starts at 11:00"
+  * "Budget express hotel for business trips" vs "Quiet hotel with elevator for family trips"
+  * "No code in general reports" vs "Must attach auth code in security compliance reviews"
+
+STEP 2 — FIVE-WAY SCOPE RELATION (only if `comparable: true`):
+- "MERGE_SUPPORT": identical applicability scope and equivalent meaning/value (OR alternative support).
+- "COEXIST_DISJOINT": mutually exclusive applicability scopes, BOTH backed by verbatim provenance.
+- "SUBSUME_EXCEPTION": one rule is a strict sub-scenario exception of the other with differing value AND verbatim child provenance (`direction`: "old_subsumes_new" or "new_subsumes_old").
+- "OVERLAP_COEXIST": overlapping scopes with compatible/coexisting values.
+- "REVISE_SAME_SCOPE": same/overlapping scope, differing value, WITH explicit temporal revision/override signal.
+- "CONFLICT": same/overlapping scope, differing value, WITHOUT explicit override signal.
+- "UNKNOWN": missing distinguishing scope provenance.
+
+Output ONLY valid JSON:
+{
+  "comparable": true | false,
+  "relation": "ORTHOGONAL | MERGE_SUPPORT | COEXIST_DISJOINT | SUBSUME_EXCEPTION | OVERLAP_COEXIST | REVISE_SAME_SCOPE | CONFLICT | UNKNOWN",
+  "direction": "symmetric | old_subsumes_new | new_subsumes_old",
+  "reason": "one concise sentence"
+}"""
+
+
 CONSTRAINED_SCOPE_MATCH_PROMPT = """Classify whether the candidate memory's applicability scope matches the current user query.
 Output ONLY valid JSON with key `verdict` in {"MATCH", "MISMATCH", "UNDERSPECIFIED"}:
 - MATCH: query explicitly satisfies all scope conditions (or candidate scope is global).

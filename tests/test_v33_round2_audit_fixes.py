@@ -466,9 +466,7 @@ class TestV33Round2AuditFixes(unittest.TestCase):
             self.assertFalse(rep["has_forget_hit"])
 
     def test_7_gate2_graph_semantics_all_4_codex_fixes(self) -> None:
-        # 7a. Bedtime vs Wake-time & Work start vs Work end NEVER falsely conflict!
-        self.assertEqual(canonicalize_slot("入睡时间"), "bedtime")
-        self.assertEqual(canonicalize_slot("起床时间"), "wake_time")
+        # 7a. Bedtime vs Wake-time & Work start vs Work end NEVER falsely conflict (without hardcoded synonym tables)!
         self.assertNotEqual(canonicalize_slot("入睡时间"), canonicalize_slot("起床时间"))
         self.assertNotEqual(canonicalize_slot("上班时间"), canonicalize_slot("下班时间"))
 

@@ -57,12 +57,10 @@ class TestV32CodexAuditFixes(unittest.TestCase):
         return writer, embedder, reranker
 
     def test_1_orthogonal_work_slots_never_false_conflict(self) -> None:
-        # Codex caught: `上班时间` and `会议次数上限` collapsed into `work_efficiency` -> false CONFLICT!
-        self.assertEqual(canonicalize_slot("上班时间"), "work_start_time")
-        self.assertEqual(canonicalize_slot("work_start_time"), "work_start_time")
-        self.assertEqual(canonicalize_slot("会议次数上限"), "meeting_limit")
-        self.assertEqual(canonicalize_slot("max_daily_meetings"), "meeting_limit")
+        # DU-DHG v4: ZERO hardcoded slot alias tables; orthogonal attributes remain distinct
+        # and NEVER trigger false CONFLICT, while same-slot contradictions DO conflict!
         self.assertNotEqual(canonicalize_slot("上班时间"), canonicalize_slot("会议次数上限"))
+        self.assertNotEqual(canonicalize_slot("work_start_time"), canonicalize_slot("max_daily_meetings"))
 
         writer, _, _ = self._make_writer(bridge_enabled=False)
         bank = DUDHGBank(domain="pal", user_id="u_work")
@@ -104,7 +102,7 @@ class TestV32CodexAuditFixes(unittest.TestCase):
         # ZERO false conflicts between orthogonal attributes!
         self.assertFalse(any(e.relation == "CONFLICT" for e in bank.scope_edges))
 
-        # True contradiction on the SAME functional slot (`work_start_time` vs `上班时间`) DOES conflict!
+        # True contradiction on the SAME attribute (`上班时间`) DOES conflict!
         writer.ingest_unit(
             bank,
             RawUnit("U3", "User: 我平时上午 11:00 才上班。"),
@@ -115,7 +113,7 @@ class TestV32CodexAuditFixes(unittest.TestCase):
                         "owner": "self",
                         "rule_kind": "soft_preference",
                         "entity": "work",
-                        "slot": "work_start_time",
+                        "slot": "上班时间",
                         "value": "11:00",
                         "proposition": "用户平时上午 11:00 才上班",
                     }

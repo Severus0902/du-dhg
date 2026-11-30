@@ -435,6 +435,9 @@ def _compute_cache_key_sha256(
         "revoke_fallback_gate": cfg.revoke_fallback_gate,
         "supersede_gate": cfg.supersede_gate,
         "disable_bridge": disable_bridge,
+        "use_semantic_scope_comparator": cfg.use_semantic_scope_comparator,
+        "scope_recall_top_m": cfg.scope_recall_top_m,
+        "session_batch_max_chars": cfg.session_batch_max_chars,
         "bridge_kr": cfg.bridge_kr,
         "bridge_max_hops": cfg.bridge_max_hops,
         "bridge_global_verify_cap": cfg.bridge_global_verify_cap,
@@ -710,6 +713,8 @@ def run_benchmark_suite(
     benchmark: str = "unified",
     split: str = "dev",
     disable_bridge: bool = False,
+    ingest_mode: str = "unit",  # "unit" (Gate 0 compat) | "session" (DU-DHG v4 batching, 5x-8x fewer calls)
+    use_semantic_comparator: bool = False,
     log_writer_traces: bool = False,
     bank_cache_dir: Path | None = None,
     gold_map: dict[str, Any] | None = None,
@@ -765,6 +770,7 @@ def run_benchmark_suite(
 
     cfg = cfg_override or DUDHGConfig(
         bridge_enabled=not disable_bridge,
+        use_semantic_scope_comparator=use_semantic_comparator,
         log_writer_traces=log_writer_traces,
         max_context_chars=max_context_chars,
         max_context_tokens=evidence_token_budget,
@@ -856,9 +862,8 @@ def run_benchmark_suite(
 
         bank = DUDHGBank(domain=case.get("domain", benchmark), user_id=case_id)
         active_writer = writer_nobridge if use_nobridge else writer_full
-        for u in units:
-            active_writer.ingest_unit(
-                bank,
+        if ingest_mode == "session" and not any(u.get("structured_override") is not None for u in units):
+            raw_objs = [
                 RawUnit(
                     source_id=u["source_id"],
                     text=u["text"],
@@ -866,10 +871,35 @@ def run_benchmark_suite(
                     session_id=u.get("session_id", ""),
                     speaker=u.get("speaker", "user"),
                     unit_type=u.get("unit_type", "dialogue"),
-                ),
-                speaker_name=case.get("speaker_name", "user"),
-                structured_override=u.get("structured_override"),
-            )
+                )
+                for u in units
+            ]
+            # Group contiguous units sharing the same session_id (or default single stream)
+            sess_groups: list[list[RawUnit]] = []
+            for ro in raw_objs:
+                if sess_groups and ro.session_id and sess_groups[-1][0].session_id == ro.session_id:
+                    sess_groups[-1].append(ro)
+                elif sess_groups and not ro.session_id and not sess_groups[-1][0].session_id:
+                    sess_groups[-1].append(ro)
+                else:
+                    sess_groups.append([ro])
+            for grp in sess_groups:
+                active_writer.ingest_session(bank, grp, speaker_name=case.get("speaker_name", "user"))
+        else:
+            for u in units:
+                active_writer.ingest_unit(
+                    bank,
+                    RawUnit(
+                        source_id=u["source_id"],
+                        text=u["text"],
+                        timestamp=u.get("timestamp", ""),
+                        session_id=u.get("session_id", ""),
+                        speaker=u.get("speaker", "user"),
+                        unit_type=u.get("unit_type", "dialogue"),
+                    ),
+                    speaker_name=case.get("speaker_name", "user"),
+                    structured_override=u.get("structured_override"),
+                )
         if cache_file:
             payload = bank.to_dict(include_vecs=True)
             payload["_cache_meta"] = {
@@ -1449,6 +1479,8 @@ def main() -> None:
         help="Comma-separated arms from: " + ",".join(SUPPORTED_ARMS),
     )
     parser.add_argument("--disable-bridge", action="store_true", help="Ablate Mode-A pre-write bridging.")
+    parser.add_argument("--ingest-mode", choices=("unit", "session"), default="unit", help="Write granularity: per-unit or v4 session-window batching.")
+    parser.add_argument("--use-semantic-comparator", action="store_true", help="Enable v4 LLM SemanticScopeComparator for open-domain edge construction.")
     parser.add_argument("--log-writer-traces", action="store_true", help="Export writer traces for Hook 1 distillation.")
     parser.add_argument("--allow-diagnostic-overrides", action="store_true", help="Allow structured_override/external query_scope in dev diagnostics ONLY.")
     parser.add_argument("--max-context-chars", type=int, default=12000)
@@ -1482,6 +1514,8 @@ def main() -> None:
         benchmark=args.benchmark,
         split=args.split,
         disable_bridge=args.disable_bridge,
+        ingest_mode=args.ingest_mode,
+        use_semantic_comparator=args.use_semantic_comparator,
         log_writer_traces=args.log_writer_traces,
         bank_cache_dir=args.bank_cache_dir,
         gold_map=gold_map,

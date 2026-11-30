@@ -42,57 +42,40 @@ class MaintenanceReport:
 
 
 def evaluate_hyperedge(bank: DUDHGBank, hedge: SupportHyperedge) -> int:
-    """Compute B_h in {0, 1} for a single AND support group hyperedge.
+    """Compute B_h in {0, 1} using the unified DU-DHG v4 version-locked AND formula:
 
-    Fail-Closed Guarantee on Partial Narrowing (v3.3):
-      1. Every premise atom must exist and have `status == "active"`.
-      2. If `required_atom_values[aid]` is specified, `atom.value` must match it.
-      3. For ANY derived hyperedge (`target.derived` or `len(premise_atom_ids) >= 2`),
-         ALWAYS compare current composite `atom_premise_fingerprint(atom)` (value + proposition + scope)
-         against creation-time `premise_value_snapshots[aid]`—even when `required_atom_values`
-         was provided OR when `atom.value` stayed identical under a proposition rewrite!
-         Any unverified mutation deterministically fails closed (`B_h = 0`, `needs_reverification = True`).
-      4. For non-derived single-atom hyperedges whose shared target node has multiple OR groups,
-         a narrowed atom's hyperedge also fails closed if its snapshot diverged so sibling OR
-         support groups are never corrupted in place!
+        B_h = I[ forall (a, ver_a) in h : status(a) == "active" AND version(a) == ver_a ]
+
+    Four invariants hold automatically with zero special-case patches:
+      1. Retraction (`status != "active"`) -> B_h = 0.
+      2. Partial narrowing / rewrite (`version` incremented, even with same value or omitted predicates)
+         -> `atom.version != locked_ver` -> B_h = 0 (Fail-Closed unless re-verified via `reverify_fn`).
+      3. Multi-OR alternative support groups unaffected by the modified atom stay B_{h'} = 1.
+      4. Single-atom non-derived sole nodes refresh both node state and `premise_versions[a]`.
     """
     if not hedge.entailment_passed or not hedge.premise_atom_ids:
         hedge.qualified_bit = 0
         return 0
 
-    target = bank.nodes.get(hedge.target_node_id)
-    is_derived = bool((target and target.derived) or len(hedge.premise_atom_ids) >= 2)
-    is_shared_or_node = len(bank.node_to_hyperedges.get(hedge.target_node_id, [])) > 1
-
     for aid in hedge.premise_atom_ids:
         atom = bank.atoms.get(aid)
-        if atom is None:
-            hedge.qualified_bit = 0
-            return 0
-        if atom.status != "active":
+        if atom is None or atom.status != "active":
             hedge.qualified_bit = 0
             return 0
 
-        # 1. Explicit predicate check (e.g., requires API P unreachable)
+        # Unified version-lock check (replaces all string-fingerprint / omitted-predicate patches!)
+        locked_ver = hedge.premise_versions.get(aid)
+        if locked_ver is not None and atom.version != locked_ver:
+            hedge.qualified_bit = 0
+            hedge.needs_reverification = True
+            return 0
+
+        # Optional explicit value predicate guard (if explicitly declared)
         req_val = hedge.required_atom_values.get(aid)
-        if req_val is not None:
-            if normalize_key(atom.value) != normalize_key(req_val):
-                hedge.qualified_bit = 0
-                hedge.needs_reverification = True
-                return 0
-
-        # 2. Composite snapshot check (catches same-value proposition rewrites AND omitted predicates!)
-        if is_derived or is_shared_or_node:
-            cur_fp = atom_premise_fingerprint(atom)
-            snap = hedge.premise_value_snapshots.get(aid)
-            if snap is not None and snap != cur_fp:
-                hedge.qualified_bit = 0
-                hedge.needs_reverification = True
-                return 0
-            if atom.narrowed and snap is None:
-                hedge.qualified_bit = 0
-                hedge.needs_reverification = True
-                return 0
+        if req_val is not None and normalize_key(atom.value) != normalize_key(req_val):
+            hedge.qualified_bit = 0
+            hedge.needs_reverification = True
+            return 0
 
     hedge.qualified_bit = 1
     hedge.needs_reverification = False
@@ -214,6 +197,7 @@ def narrow_atom_condition(
     atom.value = new_value
     atom.proposition = new_proposition
     atom.status = "active"
+    atom.version += 1
     atom.narrowed = True
     atom.overridden_by = by_source_id
     atom.override_reason = reason
@@ -232,12 +216,14 @@ def narrow_atom_condition(
             node.value = new_value
             node.proposition = new_proposition
             node.version += 1
+            hedge.premise_versions[atom_id] = atom.version
             hedge.premise_value_snapshots[atom_id] = new_fp
             if atom_id in hedge.required_atom_values:
                 hedge.required_atom_values[atom_id] = new_value
         elif reverify_fn is not None:
             # Optional re-verification hook for derived or multi-OR hyperedges under partial narrowing
             if reverify_fn(bank, hedge, atom):
+                hedge.premise_versions[atom_id] = atom.version
                 hedge.premise_value_snapshots[atom_id] = new_fp
                 if atom_id in hedge.required_atom_values:
                     hedge.required_atom_values[atom_id] = new_value

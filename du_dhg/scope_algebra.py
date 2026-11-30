@@ -45,6 +45,190 @@ EXCLUSIVE_SCOPE_DIMS = {
 }
 
 ScopeMatcherFn = Callable[[ConditionalNode, dict[str, str], str], str]
+ScopeCompareFn = Callable[[ConditionalNode, ConditionalNode], dict[str, Any]]
+
+
+def recall_scope_candidates(
+    bank: Any,
+    candidate: ConditionalNode,
+    candidate_vec: list[float] | None = None,
+    *,
+    top_m: int = 5,
+) -> list[ConditionalNode]:
+    """DU-DHG v4 Step A — Coarse Semantic/Anchor Recall (replaces rigid slot-only lookup!).
+
+    Among active same-owner L2 nodes, unions:
+      1. Dense vector similarity Top-M (`top_m`, when embeddings are available),
+      2. Shared valid projection anchors (`anchors` / `entity`),
+      3. Exact normalized non-generic `slot` matches (for structured task specs).
+    """
+    from .llm_clients import dot_product
+    from .schema import canonical_owner_group, is_valid_anchor
+
+    cand_owner = canonical_owner_group(candidate.owner)
+    active_peers = [
+        n
+        for n in bank.nodes.values()
+        if n.node_id != candidate.node_id
+        and n.support_bit == 1
+        and n.temporal_active
+        and canonical_owner_group(n.owner) == cand_owner
+    ]
+    if not active_peers:
+        return []
+
+    recalled_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(nid: str) -> None:
+        if nid not in seen:
+            seen.add(nid)
+            recalled_ids.append(nid)
+
+    # 1. Exact non-generic slot match
+    if is_comparison_slot(candidate.slot):
+        cslot = normalize_key(candidate.slot)
+        for n in active_peers:
+            if is_comparison_slot(n.slot) and normalize_key(n.slot) == cslot:
+                _add(n.node_id)
+
+    # 2. Shared canonical anchor / entity match
+    cand_keys: set[str] = set()
+    if is_valid_anchor(candidate.entity):
+        cand_keys.add(normalize_key(candidate.entity))
+    for t in candidate.triggers:
+        if is_valid_anchor(t):
+            cand_keys.add(normalize_key(t))
+    if cand_keys:
+        for n in active_peers:
+            n_keys: set[str] = set()
+            if is_valid_anchor(n.entity):
+                n_keys.add(normalize_key(n.entity))
+            for t in n.triggers:
+                if is_valid_anchor(t):
+                    n_keys.add(normalize_key(t))
+            if cand_keys & n_keys:
+                _add(n.node_id)
+
+    # 3. Dense vector Top-M recall (catches open-domain paraphrases & cross-lingual synonyms!)
+    if candidate_vec and top_m > 0:
+        scored: list[tuple[float, str]] = []
+        for n in active_peers:
+            nvec = bank.node_vecs.get(n.node_id)
+            if nvec:
+                sim = dot_product(candidate_vec, nvec)
+                if sim > 0.15:
+                    scored.append((sim, n.node_id))
+        scored.sort(key=lambda x: -x[0])
+        for _, nid in scored[:top_m]:
+            _add(nid)
+
+    by_id = {n.node_id: n for n in active_peers}
+    return [by_id[nid] for nid in recalled_ids if nid in by_id]
+
+
+class SemanticScopeComparator:
+    """DU-DHG v4 Step B — Comparable Dimension Gate (`ORTHOGONAL`) + 5-Way Scope Algebra.
+
+    Eliminates brittle hardcoded slot synonym dictionaries:
+      - When a live LLM `generate_fn` or custom `compare_fn` is provided, evaluates semantic
+        comparability FIRST (`ORTHOGONAL` skips edge creation completely), then classifies
+        the 5-way scope relation with grounded provenance enforcement!
+      - In zero-LLM offline mode, delegates cleanly to `decide_node_pair_relation` (skipping
+        cross-slot pairs as `ORTHOGONAL` so zero false conflicts ever occur).
+    """
+
+    def __init__(
+        self,
+        *,
+        generate_fn: Any = None,
+        compare_fn: ScopeCompareFn | None = None,
+        json_mode: bool = True,
+    ):
+        self.generate_fn = generate_fn
+        self.compare_fn = compare_fn
+        self.json_mode = json_mode
+
+    def compare(
+        self,
+        node_old: ConditionalNode,
+        node_new: ConditionalNode,
+        *,
+        explicit_override: bool = False,
+    ) -> tuple[str, str, str, str]:
+        """Return `(action, src_id, dst_id, reason)` where `action` may be `"ORTHOGONAL"`."""
+        if self.compare_fn is not None or self.generate_fn is not None:
+            verdict = self._invoke_semantic_comparator(node_old, node_new)
+            if verdict is not None:
+                if not verdict.get("comparable", False) or str(verdict.get("relation", "")).upper() == "ORTHOGONAL":
+                    return "ORTHOGONAL", "", "", str(verdict.get("reason", "Orthogonal dimensions"))
+                rel = str(verdict.get("relation", "UNKNOWN")).upper().strip()
+                direction = str(verdict.get("direction", "symmetric")).lower().strip()
+                reason = str(verdict.get("reason", f"{rel} via semantic comparator"))[:200]
+
+                # Enforce grounded provenance guard even on semantic LLM verdicts!
+                has_prov_old = bool((node_old.scope_provenance and node_old.scope_provenance_verified) or not node_old.scope)
+                has_prov_new = bool((node_new.scope_provenance and node_new.scope_provenance_verified) or not node_new.scope)
+
+                if rel == "MERGE_SUPPORT":
+                    return "MERGE_SUPPORT", node_old.node_id, node_new.node_id, reason
+                if rel == "COEXIST_DISJOINT":
+                    if has_prov_old and has_prov_new and (node_old.scope or node_new.scope):
+                        return "COEXIST_DISJOINT", node_old.node_id, node_new.node_id, reason
+                    return "KEEP_BOTH_UNKNOWN", node_old.node_id, node_new.node_id, "Unverified scope provenance for DISJOINT"
+                if rel == "SUBSUME_EXCEPTION":
+                    if direction == "new_subsumes_old":
+                        child, parent = node_old, node_new
+                    else:
+                        child, parent = node_new, node_old
+                    if child.scope_provenance and child.scope_provenance_verified:
+                        return "SUBSUME_EXCEPTION", parent.node_id, child.node_id, reason
+                    return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id, "Unverified child provenance for SUBSUME"
+                if rel == "REVISE_SAME_SCOPE":
+                    return "REVISE_SAME_SCOPE", node_new.node_id, node_old.node_id, reason
+                if rel == "CONFLICT":
+                    if explicit_override:
+                        return "REVISE_SAME_SCOPE", node_new.node_id, node_old.node_id, reason
+                    return "CONFLICT", node_old.node_id, node_new.node_id, reason
+                if rel == "OVERLAP_COEXIST":
+                    return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id, reason
+                return "KEEP_BOTH_UNKNOWN", node_old.node_id, node_new.node_id, reason
+
+        # Deterministic zero-LLM structural fallback (only compares matching non-generic slots)
+        if not (is_comparison_slot(node_old.slot) and is_comparison_slot(node_new.slot)):
+            return "ORTHOGONAL", "", "", "Missing comparable attribute slot"
+        if normalize_key(node_old.slot) != normalize_key(node_new.slot):
+            return "ORTHOGONAL", "", "", "Distinct attribute slots"
+        action, src_id, dst_id = decide_node_pair_relation(
+            node_new, node_old, explicit_override=explicit_override
+        )
+        return action, src_id, dst_id, f"{action} on slot '{node_new.slot}'"
+
+    def _invoke_semantic_comparator(self, node_old: ConditionalNode, node_new: ConditionalNode) -> dict[str, Any] | None:
+        if self.compare_fn is not None:
+            return self.compare_fn(node_old, node_new)
+        from .llm_clients import extract_json_object
+        from .prompts import SEMANTIC_SCOPE_COMPARATOR_PROMPT
+
+        prompt = (
+            f"Rule A (older, {node_old.node_id}):\n"
+            f"  Proposition: {node_old.proposition}\n"
+            f"  Entity/Slot/Value: {node_old.entity} | {node_old.slot} | {node_old.value}\n"
+            f"  Scope: {node_old.scope} (provenance: {node_old.scope_provenance!r})\n\n"
+            f"Rule B (newer, {node_new.node_id}):\n"
+            f"  Proposition: {node_new.proposition}\n"
+            f"  Entity/Slot/Value: {node_new.entity} | {node_new.slot} | {node_new.value}\n"
+            f"  Scope: {node_new.scope} (provenance: {node_new.scope_provenance!r})\n\n"
+            f"Output valid JSON only."
+        )
+        out_txt, _ = self.generate_fn(
+            prompt,
+            system=SEMANTIC_SCOPE_COMPARATOR_PROMPT,
+            temperature=0.0,
+            max_tokens=300,
+            json_mode=self.json_mode,
+        )
+        return extract_json_object(out_txt)
 
 
 def _norm_scope(scope: dict[str, str] | None) -> dict[str, str]:

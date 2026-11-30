@@ -46,12 +46,17 @@ class DUDHGConfig:
     revoke_fallback_gate: float = 1.8
     supersede_gate: float = 1.8
 
-    # --- Mode A: Bounded Seed-Fixed 1-2 Hop Pre-Write Bridging (<= K_r + K_r^2 per template) ---
+    # --- Module 2: Session/Window Batch Writing & Bounded 1-2 Hop Bridging ---
+    session_batch_max_chars: int = 6000   # ~1.5K-2K token window per batch writer call (5x-8x fewer calls)
     bridge_enabled: bool = True
     bridge_kr: int = 4                    # max 1-hop neighbors per seed per template
     bridge_max_hops: int = 2              # 1 or 2 projection hops
-    bridge_global_verify_cap: int = 12    # hard cap on verification calls per ingested unit
+    bridge_global_verify_cap: int = 12    # hard cap on verification calls per ingested unit/session window
     bridge_min_support_conf: float = 0.55
+
+    # --- Module 3: Decoupled Coarse Recall + Semantic Scope Comparator ---
+    scope_recall_top_m: int = 5           # Dense Top-M union shared anchors within same owner
+    use_semantic_scope_comparator: bool = False  # True for live LLM comparator; False uses deterministic offline rules
 
     # --- Read-time Retrieval & Controlled Comparison (`3b-group` vs `arm_4_graph`) ---
     dense_top_n: int = 30

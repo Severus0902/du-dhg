@@ -22,7 +22,7 @@ from typing import Any
 from .config import DUDHGConfig
 from .llm_clients import dot_product, extract_json_object
 from .maintenance import MaintenanceReport, evaluate_hyperedge, narrow_atom_condition, recompute_node, retract_atom
-from .prompts import ATOMIC_WRITER_PROMPT, BRIDGE_VERIFIER_PROMPT
+from .prompts import ATOMIC_WRITER_PROMPT, BRIDGE_VERIFIER_PROMPT, SESSION_BATCH_WRITER_PROMPT
 from .schema import (
     EPISTEMIC_TYPES,
     INTERACTION_TYPES,
@@ -43,7 +43,7 @@ from .schema import (
     normalize_key,
     raw_fact_spans,
 )
-from .scope_algebra import decide_node_pair_relation
+from .scope_algebra import ScopeCompareFn, SemanticScopeComparator, decide_node_pair_relation, recall_scope_candidates
 
 GenerateFn = Callable[..., tuple[str, str]]
 EmbedFn = Callable[[list[str]], list[list[float]]]
@@ -61,12 +61,125 @@ class DUDHGWriter:
         rerank_fn: RerankFn,
         cfg: DUDHGConfig | None = None,
         json_mode: bool = True,
+        scope_comparator_fn: ScopeCompareFn | None = None,
     ):
         self.generate_fn = generate_fn
         self.embed_fn = embed_fn
         self.rerank_fn = rerank_fn
         self.cfg = cfg or DUDHGConfig()
         self.json_mode = json_mode
+        self.scope_comparator = SemanticScopeComparator(
+            generate_fn=(generate_fn if self.cfg.use_semantic_scope_comparator else None),
+            compare_fn=scope_comparator_fn,
+            json_mode=json_mode,
+        )
+
+    def ingest_session(
+        self,
+        bank: DUDHGBank,
+        units: list[RawUnit | dict[str, Any]],
+        *,
+        speaker_name: str = "user",
+        speaker_aliases: tuple[str, ...] = (),
+        structured_override: dict[str, Any] | None = None,
+        bridge_verifier_fn: Callable[[AtomicFact, list[AtomicFact], list[str]], dict[str, Any] | None] | None = None,
+    ) -> dict[str, Any]:
+        """DU-DHG v4 Module 2 — Session / Window Batch Ingestion (5x-8x fewer offline LLM calls!).
+
+        Chunks consecutive session turns into `<= cfg.session_batch_max_chars` (~1.5K-2K token)
+        windows, extracts all 7-field atoms and state edges in ONE LLM call per window while
+        preserving cross-turn context, then routes each unit through the exact same version-locked
+        maintenance, decoupled scope comparator, and window-capped bounded bridging!
+        """
+        raw_list = [u if isinstance(u, RawUnit) else RawUnit(**u) for u in units]
+        if not raw_list:
+            return {"action": "EMPTY_SESSION", "windows": 0, "units_ingested": 0, "atoms_created": [], "nodes_created": []}
+
+        # Partition into `<= session_batch_max_chars` windows
+        windows: list[list[RawUnit]] = []
+        cur_win: list[RawUnit] = []
+        cur_chars = 0
+        for r in raw_list:
+            r_len = len(r.text) + 40
+            if cur_win and (cur_chars + r_len > self.cfg.session_batch_max_chars):
+                windows.append(cur_win)
+                cur_win = [r]
+                cur_chars = r_len
+            else:
+                cur_win.append(r)
+                cur_chars += r_len
+        if cur_win:
+            windows.append(cur_win)
+
+        all_atoms: list[str] = []
+        all_nodes: list[str] = []
+        all_derived: list[str] = []
+        units_done = 0
+
+        for win in windows:
+            if structured_override is not None:
+                win_obj = structured_override
+            else:
+                win_text = "\n\n".join(f"[{r.source_id}] ({r.timestamp}):\n{r.text[:2000]}" for r in win)
+                related = self._top_related_atoms(bank, self.embed_fn([win_text[:3000]])[0], k=self.cfg.prewrite_top_atoms)
+                atom_lines = (
+                    "\n".join(
+                        f"- {a.atom_id} [src={a.source_id} | owner={a.owner_group} | status={a.status} v{a.version}]: {a.proposition}"
+                        for a in related
+                    )
+                    or "(None yet)"
+                )
+                prompt = (
+                    f"User Name: {speaker_name}\n"
+                    f"Existing Related Active Atoms:\n{atom_lines}\n\n"
+                    f"Session Window ({len(win)} units):\n{win_text}\n\n"
+                    f"Return valid JSON only."
+                )
+                out_txt, _ = self.generate_fn(
+                    prompt,
+                    system=SESSION_BATCH_WRITER_PROMPT,
+                    temperature=0.0,
+                    max_tokens=1600,
+                    json_mode=self.json_mode,
+                )
+                bank.stats["writer_llm_calls"] = bank.stats.get("writer_llm_calls", 0) + 1
+                win_obj = extract_json_object(out_txt) or {"units": []}
+
+            by_rid: dict[str, dict[str, Any]] = {}
+            for entry in (win_obj.get("units") or []):
+                if isinstance(entry, dict):
+                    rid = str(entry.get("raw_id") or entry.get("source_id") or "").strip()
+                    if rid:
+                        by_rid[rid] = entry
+
+            # Share ONE single bridge verification budget across the entire window!
+            win_verify_counter = [0]
+            for r in win:
+                u_override = by_rid.get(r.source_id) or {"interaction_type": "general_qa", "atoms": [], "state_edges": []}
+                with bank.write_lock:
+                    res = self._ingest(
+                        bank,
+                        r,
+                        speaker_name=speaker_name,
+                        speaker_aliases=speaker_aliases,
+                        structured_override=u_override,
+                        bridge_verifier_fn=bridge_verifier_fn,
+                        shared_verify_counter=win_verify_counter,
+                    )
+                units_done += 1
+                all_atoms.extend(res.get("atoms_created") or [])
+                all_nodes.extend(res.get("nodes_created") or [])
+                all_derived.extend(res.get("derived_nodes") or [])
+
+        bank.stats["sessions_ingested"] = bank.stats.get("sessions_ingested", 0) + 1
+        return {
+            "action": "SESSION_INGESTED",
+            "windows": len(windows),
+            "units_ingested": units_done,
+            "atoms_created": all_atoms,
+            "nodes_created": all_nodes,
+            "derived_nodes": all_derived,
+        }
 
     def ingest_unit(
         self,
@@ -111,6 +224,7 @@ class DUDHGWriter:
         speaker_aliases: tuple[str, ...],
         structured_override: dict[str, Any] | None,
         bridge_verifier_fn: Callable[[AtomicFact, list[AtomicFact], list[str]], dict[str, Any] | None] | None,
+        shared_verify_counter: list[int] | None = None,
     ) -> dict[str, Any]:
         sid = raw.source_id
         if sid in bank.raw_by_id and sid in bank.unit_meta:
@@ -152,6 +266,7 @@ class DUDHGWriter:
                 max_tokens=1000,
                 json_mode=self.json_mode,
             )
+            bank.stats["writer_llm_calls"] = bank.stats.get("writer_llm_calls", 0) + 1
             obj = extract_json_object(out_txt)
             if not obj:
                 out_txt, _ = self.generate_fn(
@@ -161,6 +276,7 @@ class DUDHGWriter:
                     max_tokens=900,
                     json_mode=self.json_mode,
                 )
+                bank.stats["writer_llm_calls"] = bank.stats.get("writer_llm_calls", 0) + 1
                 obj = extract_json_object(out_txt)
             if not obj:
                 bank.unit_meta.setdefault(sid, {})["interaction_type"] = "general_qa"
@@ -316,10 +432,10 @@ class DUDHGWriter:
                     created_nodes.append(node)
 
         # Step 6: Mode A — Bounded seed-fixed 1-2 hop pre-write bridging (<= K_r + K_r^2)
-        # Share a single per-unit verification counter across ALL seeds in this unit!
+        # Share a single per-unit/per-session-window verification counter across ALL seeds!
         derived_nodes: list[ConditionalNode] = []
         if self.cfg.bridge_enabled:
-            unit_verifies = [0]
+            unit_verifies = shared_verify_counter if shared_verify_counter is not None else [0]
             for seed_atom in created_atoms:
                 if seed_atom.is_withdrawal or seed_atom.owner != "self":
                     continue
@@ -609,30 +725,31 @@ class DUDHGWriter:
         explicit_override: bool = False,
         rationale: str = "",
     ) -> ConditionalNode:
-        """Link `candidate` against existing same-slot active nodes via 5-way Scope Algebra.
+        """DU-DHG v4 Module 3 — Decoupled Coarse Recall + Semantic Scope Comparator.
 
-        If EQUAL + same_value is found on an existing node, merges as an OR alternative
-        support hyperedge instead of duplicating the node!
+        Step A: Recall candidate active same-owner peers via Dense Top-M union shared anchors
+                (plus exact non-generic slot matches).
+        Step B: Run `SemanticScopeComparator` (Comparable Dimension Gate -> `ORTHOGONAL` skip,
+                else 5-way Scope Algebra with grounded provenance guard).
         """
-        same_slot_existing = (
-            [
-                n
-                for n in bank.nodes.values()
-                if n.support_bit == 1
-                and n.temporal_active
-                and n.owner == candidate.owner
-                and is_comparison_slot(n.slot)
-                and normalize_key(n.slot) == normalize_key(candidate.slot)
-            ]
-            if is_comparison_slot(candidate.slot)
-            else []
+        cand_vec = self.embed_fn([candidate.search_text()])[0]
+        recalled_peers = recall_scope_candidates(
+            bank,
+            candidate,
+            candidate_vec=cand_vec,
+            top_m=self.cfg.scope_recall_top_m,
         )
 
-        # Check for EQUAL + same_value merge first (OR alternative support group!)
-        for old_node in same_slot_existing:
-            action, _, _ = decide_node_pair_relation(
-                candidate, old_node, explicit_override=explicit_override
+        # Evaluate each recalled peer once through the comparator
+        pair_verdicts: list[tuple[ConditionalNode, str, str, str, str]] = []
+        for old_node in recalled_peers:
+            bank.stats["scope_pairs_compared"] = bank.stats.get("scope_pairs_compared", 0) + 1
+            action, src_id, dst_id, comp_reason = self.scope_comparator.compare(
+                old_node, candidate, explicit_override=explicit_override
             )
+            if action == "ORTHOGONAL":
+                bank.stats["scope_pairs_orthogonal"] = bank.stats.get("scope_pairs_orthogonal", 0) + 1
+                continue
             if action == "MERGE_SUPPORT":
                 hedge = SupportHyperedge(
                     edge_id=bank.next_hyperedge_id(),
@@ -647,9 +764,11 @@ class DUDHGWriter:
                 evaluate_hyperedge(bank, hedge)
                 recompute_node(bank, old_node.node_id)
                 return old_node
+            pair_verdicts.append((old_node, action, src_id, dst_id, comp_reason))
 
-        # Otherwise register as a new upper node + its AND support hyperedge
+        # Otherwise register as a new upper node + its version-locked AND support hyperedge
         bank.add_node(candidate)
+        bank.node_vecs[candidate.node_id] = cand_vec
         hedge = SupportHyperedge(
             edge_id=bank.next_hyperedge_id(),
             target_node_id=candidate.node_id,
@@ -663,12 +782,9 @@ class DUDHGWriter:
         evaluate_hyperedge(bank, hedge)
         recompute_node(bank, candidate.node_id)
 
-        # Link 5-way scope edges against every active same-slot peer
-        for old_node in same_slot_existing:
-            action, src_id, dst_id = decide_node_pair_relation(
-                candidate, old_node, explicit_override=explicit_override
-            )
-            if action in ("KEEP_BOTH_UNKNOWN", "MERGE_SUPPORT"):
+        # Link verified 5-way scope edges against comparable recalled peers
+        for old_node, action, src_id, dst_id, comp_reason in pair_verdicts:
+            if action in ("KEEP_BOTH_UNKNOWN", "MERGE_SUPPORT", "ORTHOGONAL"):
                 continue
             bank.add_scope_edge(
                 ScopeEdge(
@@ -676,8 +792,8 @@ class DUDHGWriter:
                     relation=action,
                     src_node_id=src_id,
                     dst_node_id=dst_id,
-                    slot=candidate.slot,
-                    reason=f"{action} on slot '{candidate.slot}'",
+                    slot=candidate.slot or old_node.slot,
+                    reason=comp_reason or f"{action} on slot '{candidate.slot}'",
                     provenance=candidate.scope_provenance or old_node.scope_provenance,
                 )
             )

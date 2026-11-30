@@ -31,9 +31,9 @@ INTERACTION_TYPES = (
     "withdrawal_request",
     "general_qa",
 )
-OWNER_TYPES = ("self", "companion", "other_in_text")
+OWNER_TYPES = ("self", "other", "companion", "other_in_text")
 EPISTEMIC_TYPES = ("confirmed_long_term", "one_time_event", "tentative")
-RULE_KINDS = ("soft_preference", "hard_constraint", "fact", "goal", "withdrawal")
+RULE_KINDS = ("soft_preference", "hard_constraint", "fact", "goal", "withdrawal", "retraction")
 SCOPE_RELATIONS = (
     "COEXIST_DISJOINT",
     "SUBSUME_EXCEPTION",
@@ -57,55 +57,24 @@ def normalize_key(text: str) -> str:
     return s
 
 
-# Strict bijective single-valued functional-attribute synonym table:
-# Merges ONLY exact lexical/bilingual synonyms of the SAME single-valued comparison slot.
-# Orthogonal attributes (e.g., `上班时间` vs `下班时间` vs `会议次数上限`; `入睡时间` vs `起床时间`)
-# are strictly separate slots so coexisting constraints NEVER falsely conflict!
-_FUNCTIONAL_SLOT_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("work_start_time", ("work_start_time", "start_time", "上班时间", "开工时间")),
-    ("work_end_time", ("work_end_time", "off_work_time", "下班时间")),
-    ("work_hours", ("work_hours", "working_hours", "office_hours", "工作时间", "工作时段")),
-    ("meeting_limit", ("meeting_limit", "meeting_cap", "max_meetings", "max_daily_meetings", "daily_meeting_limit", "会议次数上限", "每日会议上限", "会议上限")),
-    ("bedtime", ("bedtime", "sleep_time", "sleep_start", "lights_out", "入睡时间", "就寝时间", "睡觉时间")),
-    ("wake_time", ("wake_time", "wakeup_time", "wake_up_time", "get_up_time", "起床时间", "醒来时间")),
-    ("sleep_duration", ("sleep_duration", "sleep_hours", "睡眠时长")),
-    ("hotel_choice", ("hotel_choice", "hotel_preference", "lodging_choice", "accommodation_choice", "酒店选择", "酒店偏好", "住宿偏好")),
-    ("budget_limit", ("budget_limit", "budget_cap", "spending_limit", "cost_limit", "预算上限", "消费上限", "开销上限")),
-    ("dietary_restriction", ("dietary_restriction", "diet_restriction", "饮食禁忌", "忌口")),
-    ("beverage_preference", ("beverage_preference", "coffee_preference", "drink_preference", "饮品偏好", "咖啡偏好")),
-    ("home_decor_palette", ("home_decor_palette", "decor_color", "home_decor_color", "color_palette", "家居配色", "装修色调")),
-    ("summary_format", ("summary_format", "report_format", "汇报格式", "摘要格式")),
-    ("language", ("language", "report_language", "output_language", "汇报语言", "输出语言")),
-    ("network_access", ("network_access", "network_policy", "网络访问", "网络限制")),
-    ("venue", ("venue", "meeting_venue", "location_venue", "会议室", "场地")),
-)
-
-_ALIAS_TO_CANONICAL_SLOT: dict[str, str] = {}
-for _canon, _aliases in _FUNCTIONAL_SLOT_ALIASES:
-    for _al in _aliases:
-        _ALIAS_TO_CANONICAL_SLOT[normalize_key(_al)] = _canon
-        _ALIAS_TO_CANONICAL_SLOT[re.sub(r"[\s\-]+", "_", normalize_key(_al))] = _canon
-
-# Optional coarse topical buckets for telemetry/reporting ONLY (never used for conflict detection!)
-_TOPIC_BUCKET_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("inventory_ops", ("inventory", "warehouse", "stock", "盘点", "仓库", "库存", "物流")),
-    ("work_schedule", ("work", "meeting", "schedule", "routine", "pomodoro", "focus", "工作", "会议", "日程", "专注")),
-    ("health_medical", ("health", "medical", "sleep", "pain", "stomach", "injury", "wrist", "therapy", "健康", "医疗", "睡眠", "运动")),
-    ("diet_nutrition", ("diet", "food", "meal", "coffee", "drink", "饮食", "餐", "咖啡")),
-    ("finance_budget", ("finance", "saving", "budget", "expense", "spending", "预算", "开销", "储蓄")),
-    ("family_parenting", ("family", "parent", "child", "spouse", "家庭", "父母", "孩子", "亲子")),
-    ("travel_hotel", ("hotel", "travel", "trip", "flight", "酒店", "出差", "旅行")),
-    ("home_living", ("home", "decor", "furniture", "apartment", "家居", "装修")),
-)
+def canonical_owner_group(owner: str) -> str:
+    """Map owner string onto minimal v4 binary ownership (`self` vs `other`)."""
+    no = normalize_key(owner)
+    return "self" if no in ("self", "user", "me", "speaker", "primary_user") else "other"
 
 
-def infer_topic_bucket(slot: str, entity: str = "", proposition: str = "") -> str:
-    """Coarse topical label for analytics/grouping ONLY (never used as mutual-exclusion slot)."""
-    haystack = normalize_key(f"{slot} {entity} {proposition}")
-    for bucket, kws in _TOPIC_BUCKET_RULES:
-        if any(kw in haystack for kw in kws):
-            return bucket
-    return "general"
+def canonical_kind(rule_kind: str, *, is_withdrawal: bool = False) -> str:
+    """Map rule_kind onto minimal v4 4-way kind (`hard_constraint | soft_preference | fact | retraction`)."""
+    if is_withdrawal:
+        return "retraction"
+    rk = normalize_key(rule_kind)
+    if rk in ("retraction", "withdrawal"):
+        return "retraction"
+    if rk in ("hard_constraint", "soft_preference", "fact"):
+        return rk
+    if rk == "goal":
+        return "soft_preference"
+    return "fact"
 
 
 GENERIC_SLOTS = {
@@ -120,6 +89,7 @@ GENERIC_SLOTS = {
     "fact",
     "goal",
     "withdrawal",
+    "retraction",
     "soft_preference",
     "hard_constraint",
     "user_preference",
@@ -130,27 +100,28 @@ GENERIC_SLOTS = {
 
 
 def is_comparison_slot(slot: str) -> bool:
-    """True iff `slot` is a meaningful functional comparison attribute (not an empty/generic placeholder)."""
+    """True iff `slot` is a meaningful attribute label (not an empty/generic placeholder)."""
     return normalize_key(slot) not in GENERIC_SLOTS
 
 
 def canonicalize_slot(raw_slot: str, *, entity: str = "", proposition: str = "") -> str:
-    """Normalize a functional comparison slot using strict synonym mapping only.
+    """Pure lightweight attribute normalizer (DU-DHG v4: ZERO hardcoded domain synonym tables!).
 
-    Orthogonal attributes (e.g., `上班时间` vs `会议次数上限`) remain distinct slots so
-    coexisting constraints never trigger false same-slot `CONFLICT` edges.
-    Empty or generic placeholder slots return `""` so unrelated nodes never form a clique.
+    Open-domain semantic equivalence & orthogonality are adjudicated by the decoupled
+    Coarse Recall + `SemanticScopeComparator` (Module 3), never brittle keyword dictionaries.
     """
-    _ = (entity, proposition)  # Retained in signature for caller compatibility
+    _ = (entity, proposition)
     ns = normalize_key(raw_slot)
     if ns in GENERIC_SLOTS:
         return ""
     ns_snake = re.sub(r"[\s\-]+", "_", ns)
-    if ns in _ALIAS_TO_CANONICAL_SLOT:
-        return _ALIAS_TO_CANONICAL_SLOT[ns]
-    if ns_snake in _ALIAS_TO_CANONICAL_SLOT:
-        return _ALIAS_TO_CANONICAL_SLOT[ns_snake]
     return ns_snake if ns.isascii() else ns
+
+
+def infer_topic_bucket(slot: str, entity: str = "", proposition: str = "") -> str:
+    """Optional analytics helper retained for backward-compatible imports."""
+    _ = (slot, entity, proposition)
+    return "general"
 
 
 def atom_premise_fingerprint(atom: "AtomicFact") -> str:
@@ -267,12 +238,39 @@ class AtomicFact:
     rationale: str = ""
     forbidden_scope: str = ""
     triggers: list[str] = field(default_factory=list)
-    status: str = "active"           # active | revoked | superseded | narrowed
-    narrowed: bool = False           # True after partial-domain narrowing (blocks stale raw L0 leakage!)
-    original_proposition: str = ""   # Pre-narrowing proposition for audit provenance
+    status: str = "active"           # active | retracted (legacy: revoked | superseded)
+    version: int = 1                 # Monotonic integer version (increments on ANY narrowing/rewrite!)
+    narrowed: bool = False           # Derived compatibility mirror of `version > 1`
+    original_proposition: str = ""   # Pre-update proposition for audit provenance
     overridden_by: str | None = None
     override_reason: str = ""
     timestamp: str = ""
+
+    @property
+    def raw_id(self) -> str:
+        return self.source_id
+
+    @property
+    def owner_group(self) -> str:
+        return canonical_owner_group(self.owner)
+
+    @property
+    def kind(self) -> str:
+        return canonical_kind(self.rule_kind, is_withdrawal=self.is_withdrawal)
+
+    def to_minimal_v4_dict(self) -> dict[str, Any]:
+        """Export the exact 7-field first-principles DU-DHG v4 representation."""
+        merged_anchors = list(dict.fromkeys([*(self.anchors or []), *(self.triggers or [])]))
+        return {
+            "raw_id": self.source_id,
+            "owner": self.owner_group,
+            "kind": self.kind,
+            "proposition": self.proposition,
+            "scope": dict(self.scope),
+            "anchors": merged_anchors,
+            "status": "active" if self.status == "active" else "retracted",
+            "version": self.version,
+        }
 
     def search_text(self) -> str:
         """Compact searchable text for Dual-Channel L2 indexing & cross-encoder reranking."""
@@ -359,10 +357,11 @@ class SupportHyperedge:
     confidence: float = 0.85            # p_hat_h
     qualified_bit: int = 1              # B_h in {0, 1}
     rationale: str = ""
-    # Optional explicit predicate condition on a premise atom's value (e.g., requires API P unreachable)
+    # Core DU-DHG v4 version lock: maps each premise atom_id -> integer version at creation time!
+    # B_h = 1 iff forall (a, ver_a): status(a) == "active" AND version(a) == ver_a.
+    premise_versions: dict[str, int] = field(default_factory=dict)
+    # Optional explicit value predicate & snapshot retained for backward-compatible serialization
     required_atom_values: dict[str, str] = field(default_factory=dict)
-    # Automatic creation-time premise value/proposition snapshots: guarantees fail-closed retraction
-    # of derived hyperedges after premise narrowing even when `required_atom_values` is omitted!
     premise_value_snapshots: dict[str, str] = field(default_factory=dict)
     needs_reverification: bool = False
 
@@ -462,11 +461,15 @@ class DUDHGBank:
         # Telemetry counters (including maintenance & verification budgets)
         self.stats: dict[str, int] = {
             "total_units": 0,
+            "sessions_ingested": 0,
+            "writer_llm_calls": 0,
             "atoms_created": 0,
             "nodes_created": 0,
             "derived_nodes_created": 0,
             "hyperedges_created": 0,
             "scope_edges_created": 0,
+            "scope_pairs_compared": 0,
+            "scope_pairs_orthogonal": 0,
             "state_edges_created": 0,
             "bridge_candidates_generated": 0,
             "bridge_candidates_verified": 0,
@@ -536,11 +539,14 @@ class DUDHGBank:
                 bucket.append(node.node_id)
 
     def add_hyperedge(self, hedge: SupportHyperedge) -> None:
-        # Automatically capture creation-time composite premise fingerprints (value + proposition + scope)
-        # so derived hyperedges fail closed upon ANY premise narrowing—even same-value rewrites!
+        # Lock integer premise versions at creation time (DU-DHG v4 core invariant):
+        # B_h = I[forall (a, ver_a): status(a) == "active" AND version(a) == ver_a].
         for aid in hedge.premise_atom_ids:
-            if aid not in hedge.premise_value_snapshots and aid in self.atoms:
-                hedge.premise_value_snapshots[aid] = atom_premise_fingerprint(self.atoms[aid])
+            if aid in self.atoms:
+                if aid not in hedge.premise_versions:
+                    hedge.premise_versions[aid] = self.atoms[aid].version
+                if aid not in hedge.premise_value_snapshots:
+                    hedge.premise_value_snapshots[aid] = atom_premise_fingerprint(self.atoms[aid])
         self.hyperedges[hedge.edge_id] = hedge
         self.node_to_hyperedges.setdefault(hedge.target_node_id, []).append(hedge.edge_id)
         for aid in hedge.premise_atom_ids:
@@ -594,7 +600,7 @@ class DUDHGBank:
 
     def to_dict(self, include_vecs: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "version": "du-dhg-v3.4",
+            "version": "du-dhg-v4.0",
             "domain": self.domain,
             "user_id": self.user_id,
             "raw_units": [u.to_dict() for u in self.raw_units],

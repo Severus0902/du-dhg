@@ -37,8 +37,10 @@ from .schema import (
 from .scope_algebra import (
     AdjudicationResult,
     ScopeAdjudicator,
+    SemanticScopeComparator,
     classify_scope_relation,
     decide_node_pair_relation,
+    recall_scope_candidates,
     rule_based_scope_match,
 )
 from .writer import DUDHGWriter
