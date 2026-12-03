@@ -34,6 +34,13 @@ class DUDHGConfig:
     api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
     api_model: str = field(default_factory=lambda: os.getenv("MEMORY_TEACHER_MODEL", "gpt-4.1"))
 
+    # Local Codex CLI backend (for zero-GPU local Mac experiments via `codex exec`)
+    codex_bin: str = field(default_factory=lambda: os.getenv("CODEX_BIN", "codex"))
+    codex_home: str | None = field(default_factory=lambda: os.getenv("CODEX_HOME") or None)
+    codex_model: str | None = field(default_factory=lambda: os.getenv("CODEX_MODEL") or None)
+    codex_reasoning_effort: str = field(default_factory=lambda: os.getenv("CODEX_REASONING_EFFORT", "low"))
+    codex_timeout: int = 180
+
     # Embedding + Reranker HTTP service (e.g., Qwen3-Embedding-4B + Qwen3-Reranker-4B)
     retriever_url: str = field(default_factory=lambda: os.getenv("MEMORY_RETRIEVER_URL", "http://127.0.0.1:19107"))
 
@@ -54,8 +61,11 @@ class DUDHGConfig:
     bridge_global_verify_cap: int = 12    # hard cap on verification calls per ingested unit/session window
     bridge_min_support_conf: float = 0.55
 
-    # --- Module 3: Decoupled Coarse Recall + Semantic Scope Comparator ---
+    # --- Module 3: Decoupled Coarse Recall + 1-to-M Batched Decomposed Semantic Scope Comparator ---
     scope_recall_top_m: int = 5           # Dense Top-M union shared anchors within same owner
+    scope_recall_min_sim: float = 0.15    # Minimum cosine similarity for dense peer recall
+    scope_comparator_batch_size: int = 8  # Max peers per 1-to-M batched LLM comparator call (~10x fewer calls)
+    scope_comparator_use_batch: bool = True
     use_semantic_scope_comparator: bool = False  # True for live LLM comparator; False uses deterministic offline rules
 
     # --- Read-time Retrieval & Controlled Comparison (`3b-group` vs `arm_4_graph`) ---

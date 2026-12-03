@@ -46,6 +46,7 @@ EXCLUSIVE_SCOPE_DIMS = {
 
 ScopeMatcherFn = Callable[[ConditionalNode, dict[str, str], str], str]
 ScopeCompareFn = Callable[[ConditionalNode, ConditionalNode], dict[str, Any]]
+ScopeBatchCompareFn = Callable[[list[ConditionalNode], ConditionalNode], Any]
 
 
 def recall_scope_candidates(
@@ -54,6 +55,7 @@ def recall_scope_candidates(
     candidate_vec: list[float] | None = None,
     *,
     top_m: int = 5,
+    min_sim: float = 0.15,
 ) -> list[ConditionalNode]:
     """DU-DHG v4 Step A — Coarse Semantic/Anchor Recall (replaces rigid slot-only lookup!).
 
@@ -117,7 +119,7 @@ def recall_scope_candidates(
             nvec = bank.node_vecs.get(n.node_id)
             if nvec:
                 sim = dot_product(candidate_vec, nvec)
-                if sim > 0.15:
+                if sim > min_sim:
                     scored.append((sim, n.node_id))
         scored.sort(key=lambda x: -x[0])
         for _, nid in scored[:top_m]:
@@ -127,15 +129,76 @@ def recall_scope_candidates(
     return [by_id[nid] for nid in recalled_ids if nid in by_id]
 
 
-class SemanticScopeComparator:
-    """DU-DHG v4 Step B — Comparable Dimension Gate (`ORTHOGONAL`) + 5-Way Scope Algebra.
+def map_decomposed_verdict_to_action(
+    node_old: ConditionalNode,
+    node_new: ConditionalNode,
+    verdict: dict[str, Any],
+    *,
+    explicit_override: bool = False,
+) -> tuple[str, str, str, str]:
+    """DU-DHG v4.1 Deterministic Scope Algebra over 3 decomposed LLM predicates.
 
-    Eliminates brittle hardcoded slot synonym dictionaries:
-      - When a live LLM `generate_fn` or custom `compare_fn` is provided, evaluates semantic
-        comparability FIRST (`ORTHOGONAL` skips edge creation completely), then classifies
-        the 5-way scope relation with grounded provenance enforcement!
-      - In zero-LLM offline mode, delegates cleanly to `decide_node_pair_relation` (skipping
-        cross-slot pairs as `ORTHOGONAL` so zero false conflicts ever occur).
+    Takes the atomic LLM predictions (`same_decision_dimension`, `scope_relation`,
+    `value_relation`, optional `explicit_override`) and deterministically computes the
+    exact `ScopeEdge` action while enforcing grounded provenance guards.
+    """
+    if not verdict or not bool(verdict.get("same_decision_dimension", False)):
+        return "ORTHOGONAL", "", "", str((verdict or {}).get("reason", "Orthogonal decision dimensions"))[:200]
+
+    scope_rel = str(verdict.get("scope_relation", "UNKNOWN")).upper().strip()
+    val_rel = str(verdict.get("value_relation", "COMPATIBLE")).upper().strip()
+    llm_override = bool(verdict.get("explicit_override", False))
+    eff_override = bool(explicit_override or llm_override)
+    reason = str(verdict.get("reason", f"{scope_rel}/{val_rel} via batched decomposed comparator"))[:200]
+
+    has_prov_old = bool((node_old.scope_provenance and node_old.scope_provenance_verified) or not node_old.scope)
+    has_prov_new = bool((node_new.scope_provenance and node_new.scope_provenance_verified) or not node_new.scope)
+
+    if scope_rel == "DISJOINT":
+        if has_prov_old and has_prov_new and (node_old.scope or node_new.scope):
+            return "COEXIST_DISJOINT", node_old.node_id, node_new.node_id, reason
+        return "KEEP_BOTH_UNKNOWN", node_old.node_id, node_new.node_id, "Unverified scope provenance for DISJOINT"
+
+    if scope_rel in ("OLD_SUBSUMES_NEW", "NEW_SUBSUMES_OLD"):
+        if val_rel in ("EQUIVALENT", "COMPATIBLE"):
+            return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id, reason
+        if scope_rel == "NEW_SUBSUMES_OLD":
+            parent, child = node_new, node_old
+        else:
+            parent, child = node_old, node_new
+        if child.scope_provenance and child.scope_provenance_verified:
+            return "SUBSUME_EXCEPTION", parent.node_id, child.node_id, reason
+        return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id, "Unverified child provenance for SUBSUME"
+
+    if scope_rel == "EQUAL":
+        if val_rel == "EQUIVALENT":
+            return "MERGE_SUPPORT", node_old.node_id, node_new.node_id, reason
+        if val_rel == "COMPATIBLE":
+            return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id, reason
+        if eff_override:
+            return "REVISE_SAME_SCOPE", node_new.node_id, node_old.node_id, reason
+        return "CONFLICT", node_old.node_id, node_new.node_id, reason
+
+    if scope_rel == "OVERLAP":
+        if val_rel in ("EQUIVALENT", "COMPATIBLE"):
+            return "OVERLAP_COEXIST", node_old.node_id, node_new.node_id, reason
+        if eff_override:
+            return "REVISE_SAME_SCOPE", node_new.node_id, node_old.node_id, reason
+        return "CONFLICT", node_old.node_id, node_new.node_id, reason
+
+    return "KEEP_BOTH_UNKNOWN", node_old.node_id, node_new.node_id, reason
+
+
+class SemanticScopeComparator:
+    """DU-DHG v4.1 Step B — 1-to-M Batched Decomposed Comparator (`ORTHOGONAL` Gate) + 5-Way Scope Algebra.
+
+    Eliminates brittle hardcoded slot synonym dictionaries while preventing O(R * M) LLM call blowup:
+      - In batched mode (`use_batch=True`, default), sends ONE 1-to-M call per new node asking
+        for sparse comparable peers with 3 atomic predicates (`same_decision_dimension`,
+        `scope_relation`, `value_relation`), then applies deterministic Python Scope Algebra
+        (`map_decomposed_verdict_to_action`) with strict grounded provenance guards!
+      - Preserves full backward compatibility with pairwise `compare()` / `compare_fn` and
+        zero-LLM offline deterministic fallback.
     """
 
     def __init__(
@@ -143,11 +206,127 @@ class SemanticScopeComparator:
         *,
         generate_fn: Any = None,
         compare_fn: ScopeCompareFn | None = None,
+        batch_compare_fn: ScopeBatchCompareFn | None = None,
         json_mode: bool = True,
+        batch_size: int = 8,
+        use_batch: bool = True,
     ):
         self.generate_fn = generate_fn
         self.compare_fn = compare_fn
+        self.batch_compare_fn = batch_compare_fn
         self.json_mode = json_mode
+        self.batch_size = max(1, int(batch_size))
+        self.use_batch = bool(use_batch)
+
+    def compare_batch(
+        self,
+        old_nodes: list[ConditionalNode],
+        node_new: ConditionalNode,
+        *,
+        explicit_override: bool = False,
+    ) -> tuple[list[tuple[ConditionalNode, str, str, str, str]], int]:
+        """Compare `node_new` against `old_nodes` in 1-to-M batches.
+
+        Returns `(verdicts, llm_calls_made)` where each verdict is
+        `(old_node, action, src_id, dst_id, reason)`.
+        """
+        if not old_nodes:
+            return [], 0
+
+        # Priority 1: explicit pairwise mock hook (backward compatibility with v4.0 tests)
+        if self.compare_fn is not None:
+            out: list[tuple[ConditionalNode, str, str, str, str]] = []
+            for old_n in old_nodes:
+                action, src_id, dst_id, reason = self.compare(old_n, node_new, explicit_override=explicit_override)
+                out.append((old_n, action, src_id, dst_id, reason))
+            return out, 0
+
+        # Priority 2: 1-to-M batched decomposed comparison (1 LLM call per <= batch_size peers!)
+        if self.batch_compare_fn is not None or (self.generate_fn is not None and self.use_batch):
+            results: list[tuple[ConditionalNode, str, str, str, str]] = []
+            llm_calls = 0
+            for start in range(0, len(old_nodes), self.batch_size):
+                chunk = old_nodes[start : start + self.batch_size]
+                raw_items = self._invoke_batch_comparator(chunk, node_new)
+                if self.batch_compare_fn is None:
+                    llm_calls += 1
+                by_pid: dict[str, dict[str, Any]] = {}
+                for item in raw_items:
+                    if isinstance(item, dict):
+                        pid = str(item.get("peer_id") or "").strip()
+                        if pid:
+                            by_pid[pid] = item
+                for old_n in chunk:
+                    item = by_pid.get(old_n.node_id)
+                    if item is None:
+                        results.append((old_n, "ORTHOGONAL", "", "", "Omitted as orthogonal by 1-to-M comparator"))
+                    else:
+                        action, src_id, dst_id, reason = map_decomposed_verdict_to_action(
+                            old_n, node_new, item, explicit_override=explicit_override
+                        )
+                        results.append((old_n, action, src_id, dst_id, reason))
+            return results, llm_calls
+
+        # Priority 3: pairwise live LLM comparator (explicitly opted out of batching)
+        if self.generate_fn is not None:
+            out = []
+            for old_n in old_nodes:
+                action, src_id, dst_id, reason = self.compare(old_n, node_new, explicit_override=explicit_override)
+                out.append((old_n, action, src_id, dst_id, reason))
+            return out, len(old_nodes)
+
+        # Priority 4: zero-LLM deterministic structural fallback
+        out = []
+        for old_n in old_nodes:
+            action, src_id, dst_id, reason = self.compare(old_n, node_new, explicit_override=explicit_override)
+            out.append((old_n, action, src_id, dst_id, reason))
+        return out, 0
+
+    def _invoke_batch_comparator(
+        self,
+        chunk: list[ConditionalNode],
+        node_new: ConditionalNode,
+    ) -> list[dict[str, Any]]:
+        if self.batch_compare_fn is not None:
+            res = self.batch_compare_fn(chunk, node_new)
+            if isinstance(res, dict):
+                return [x for x in (res.get("comparisons") or []) if isinstance(x, dict)]
+            return [x for x in (res or []) if isinstance(x, dict)]
+
+        from .llm_clients import extract_json_object
+        from .prompts import SEMANTIC_SCOPE_BATCH_COMPARATOR_PROMPT
+
+        peer_lines = [
+            f"- {n.node_id}: Proposition={n.proposition!r} | Entity/Slot/Value=({n.entity} | {n.slot} | {n.value}) | "
+            f"Scope={n.scope} (provenance={n.scope_provenance!r})"
+            for n in chunk
+        ]
+        prompt = (
+            f"NEW_RULE ({node_new.node_id}):\n"
+            f"  Proposition: {node_new.proposition!r}\n"
+            f"  Entity/Slot/Value: ({node_new.entity} | {node_new.slot} | {node_new.value})\n"
+            f"  Scope: {node_new.scope} (provenance={node_new.scope_provenance!r})\n\n"
+            f"EXISTING_RULES ({len(chunk)} candidates, same owner):\n"
+            + "\n".join(peer_lines)
+            + "\n\nOutput valid JSON only with key `comparisons` (omit orthogonal rules)."
+        )
+        try:
+            out_txt, _ = self.generate_fn(
+                prompt,
+                system=SEMANTIC_SCOPE_BATCH_COMPARATOR_PROMPT,
+                temperature=0.0,
+                max_tokens=700,
+                json_mode=self.json_mode,
+            )
+        except RuntimeError as exc:
+            if "blocked by our safety systems" in str(exc):
+                print(f"  [warn] safety-filtered scope batch skipped ({node_new.node_id})", flush=True)
+                return []
+            raise
+        obj = extract_json_object(out_txt)
+        if not obj:
+            return []
+        return [x for x in (obj.get("comparisons") or []) if isinstance(x, dict)]
 
     def compare(
         self,
@@ -160,6 +339,10 @@ class SemanticScopeComparator:
         if self.compare_fn is not None or self.generate_fn is not None:
             verdict = self._invoke_semantic_comparator(node_old, node_new)
             if verdict is not None:
+                if "same_decision_dimension" in verdict:
+                    return map_decomposed_verdict_to_action(
+                        node_old, node_new, verdict, explicit_override=explicit_override
+                    )
                 if not verdict.get("comparable", False) or str(verdict.get("relation", "")).upper() == "ORTHOGONAL":
                     return "ORTHOGONAL", "", "", str(verdict.get("reason", "Orthogonal dimensions"))
                 rel = str(verdict.get("relation", "UNKNOWN")).upper().strip()

@@ -6,12 +6,15 @@ from .assembler import DecisionBriefingAssembler, resolve_non_collateral_unit_te
 from .bm25 import SimpleBM25, query_centered_snippet, tokenize
 from .config import DUDHGConfig
 from .llm_clients import (
+    CodexCLIClient,
     LocalBM25Reranker,
     LocalHashEmbedder,
     OpenAIChatClient,
     RetrieverServiceClient,
     VLLMClient,
     extract_json_object,
+    parse_codex_jsonl_output,
+    resolve_codex_binary,
 )
 from .maintenance import (
     MaintenanceReport,
@@ -40,6 +43,7 @@ from .scope_algebra import (
     SemanticScopeComparator,
     classify_scope_relation,
     decide_node_pair_relation,
+    map_decomposed_verdict_to_action,
     recall_scope_candidates,
     rule_based_scope_match,
 )
@@ -48,6 +52,7 @@ from .writer import DUDHGWriter
 __all__ = [
     "AdjudicationResult",
     "AtomicFact",
+    "CodexCLIClient",
     "DUDHGWriter",
     "DUDHGBank",
     "DUDHGConfig",
@@ -73,12 +78,17 @@ __all__ = [
     "decide_node_pair_relation",
     "evaluate_hyperedge",
     "extract_json_object",
+    "map_decomposed_verdict_to_action",
     "narrow_atom_condition",
+    "parse_codex_jsonl_output",
     "propagate_from_atoms",
     "query_centered_snippet",
+    "recall_scope_candidates",
     "recompute_node",
+    "resolve_codex_binary",
     "resolve_non_collateral_unit_text",
     "retract_atom",
     "rule_based_scope_match",
+    "SemanticScopeComparator",
     "tokenize",
 ]

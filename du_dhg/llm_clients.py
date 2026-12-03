@@ -8,10 +8,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from .bm25 import SimpleBM25, tokenize
@@ -300,6 +304,236 @@ class OpenAIChatClient:
         return text, finish
 
 
+def resolve_codex_binary(configured: str = "codex") -> str:
+    """Resolve local `codex` CLI binary across PATH and standard user-local locations."""
+    if configured:
+        p = Path(configured).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        found = shutil.which(configured)
+        if found:
+            return found
+    for cand in (
+        Path.home() / ".local" / "bin" / "codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    raise FileNotFoundError(
+        f"Codex CLI binary not found (configured={configured!r}). "
+        "Pass --codex-bin /path/to/codex or set CODEX_BIN."
+    )
+
+
+def parse_codex_jsonl_output(stdout: str) -> tuple[str, dict[str, int], str | None]:
+    """Parse `codex exec --json` JSONL events into `(agent_text, usage, error_message)`."""
+    last_message = ""
+    usage: dict[str, int] = {}
+    errors: list[str] = []
+
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get("type") or "")
+        if ev_type == "item.completed":
+            item = ev.get("item")
+            if isinstance(item, dict):
+                if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    last_message = item["text"].strip()
+                elif item.get("type") == "error" and item.get("message"):
+                    errors.append(str(item["message"]))
+        elif ev_type == "turn.completed":
+            raw_u = ev.get("usage")
+            if isinstance(raw_u, dict):
+                pt = int(raw_u.get("input_tokens") or 0)
+                ct = int(raw_u.get("output_tokens") or 0)
+                usage = {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": pt + ct,
+                }
+                if raw_u.get("cached_input_tokens") is not None:
+                    usage["cached_input_tokens"] = int(raw_u["cached_input_tokens"])
+        elif ev_type == "turn.failed":
+            err = ev.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                errors.append(str(err["message"]))
+            elif err:
+                errors.append(str(err))
+        elif ev_type == "error" and ev.get("message"):
+            errors.append(str(ev["message"]))
+
+    err_msg = " | ".join(errors) if errors else None
+    return last_message, usage, err_msg
+
+
+class CodexCLIClient:
+    """Zero-dependency local Codex CLI client (`codex exec --ephemeral --json`).
+
+    Enables running full DU-DHG v4.1 offline indexing, batched scope comparison,
+    Reader QA, PAL G-Score Judge, and counterfactual benchmark synthesis directly
+    via an authenticated local `codex` CLI without managing separate API keys.
+    """
+
+    def __init__(
+        self,
+        cfg: DUDHGConfig,
+        *,
+        runner_fn: Any = None,
+        max_retries: int = 6,
+    ):
+        self.cfg = cfg
+        self._runner_fn = runner_fn
+        self.max_retries = max(1, int(max_retries))
+        self._bin_path: str | None = None
+        self._lock = threading.Lock()
+        self.total_calls = 0
+        self.total_prompt_tokens = 0
+        self.total_completion_tokens = 0
+
+    def _get_bin(self) -> str:
+        if self._bin_path is None:
+            self._bin_path = resolve_codex_binary(self.cfg.codex_bin)
+        return self._bin_path
+
+    def _build_stdin_prompt(self, prompt: str, *, system: str | None, json_mode: bool) -> str:
+        parts = [
+            "EXECUTION CONSTRAINTS (STRICT): Do NOT run any shell commands, inspect files, "
+            "or invoke external tools. Respond directly in a single message using ONLY the "
+            "instructions and context provided below."
+        ]
+        if json_mode:
+            parts.append("OUTPUT FORMAT (STRICT): Return ONLY a single valid JSON object with no markdown fences or extra prose.")
+        if system:
+            parts.append(f"=== SYSTEM INSTRUCTIONS ===\n{system.strip()}")
+        parts.append(f"=== USER INPUT ===\n{prompt.strip()}")
+        return "\n\n".join(parts) + "\n"
+
+    def _build_cmd(self) -> list[str]:
+        cmd = [
+            self._get_bin(),
+            "exec",
+            "-C",
+            "/tmp",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-rules",
+            "-s",
+            "read-only",
+            "--json",
+        ]
+        if self.cfg.codex_reasoning_effort:
+            cmd.extend(["-c", f"model_reasoning_effort={self.cfg.codex_reasoning_effort}"])
+        if self.cfg.codex_model:
+            cmd.extend(["-m", self.cfg.codex_model])
+        cmd.append("-")
+        return cmd
+
+    def generate_with_usage(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 900,
+        json_mode: bool = False,
+        timeout: int | None = None,
+        **_: Any,
+    ) -> tuple[str, str, dict[str, int]]:
+        del temperature, max_tokens  # Managed by Codex CLI model profile
+        stdin_payload = self._build_stdin_prompt(prompt, system=system, json_mode=json_mode)
+        eff_timeout = int(timeout if timeout is not None else self.cfg.codex_timeout)
+        last_err: Exception | None = None
+
+        for attempt in range(self.max_retries):
+            try:
+                cmd = self._build_cmd()
+                if self._runner_fn is not None:
+                    rc, stdout, stderr = self._runner_fn(cmd, stdin_payload, eff_timeout)
+                else:
+                    sub_env = dict(os.environ)
+                    if self.cfg.codex_home:
+                        sub_env["CODEX_HOME"] = str(Path(self.cfg.codex_home).expanduser())
+                    proc = subprocess.run(
+                        cmd,
+                        input=stdin_payload,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=eff_timeout,
+                        env=sub_env,
+                        check=False,
+                    )
+                    rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+
+                text, usage, err_msg = parse_codex_jsonl_output(stdout)
+                if rc == 0 and text:
+                    with self._lock:
+                        self.total_calls += 1
+                        self.total_prompt_tokens += int(usage.get("prompt_tokens", 0))
+                        self.total_completion_tokens += int(usage.get("completion_tokens", 0))
+                    return text, "stop", usage
+
+                detail = err_msg or (stderr or "").strip() or f"exit_code={rc}, empty agent_message"
+                # Fast-fail on non-transient configuration/model/safety errors
+                if any(
+                    k in detail
+                    for k in (
+                        "model_not_found",
+                        "invalid_request_error",
+                        "not supported when using Codex",
+                        "blocked by our safety systems",
+                    )
+                ):
+                    raise RuntimeError(f"Codex CLI non-retryable error: {detail}")
+                raise RuntimeError(f"Codex CLI error (rc={rc}): {detail}")
+            except (PermissionError, FileNotFoundError):
+                raise
+            except RuntimeError as exc:
+                if "non-retryable" in str(exc):
+                    raise
+                last_err = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(15.0, 2.0 * (attempt + 1)))
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < self.max_retries:
+                    time.sleep(min(15.0, 2.0 * (attempt + 1)))
+
+        raise RuntimeError(f"CodexCLIClient call failed after {self.max_retries} attempts: {last_err}")
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 900,
+        json_mode: bool = False,
+        timeout: int | None = None,
+        **kwargs: Any,
+    ) -> tuple[str, str]:
+        text, finish, _ = self.generate_with_usage(
+            prompt,
+            system=system,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            timeout=timeout,
+            **kwargs,
+        )
+        return text, finish
+
+
 class RetrieverServiceClient:
     """HTTP client for Qwen3-Embedding-4B + Qwen3-Reranker-4B FastAPI service."""
 
@@ -348,17 +582,31 @@ class RetrieverServiceClient:
         return []
 
 
-class LocalHashEmbedder:
-    """Deterministic bag-of-tokens hashed embedding (zero external dependencies)."""
+_HASH_STOPWORDS = frozenset(
+    {
+        "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "at", "by", "from",
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+        "that", "this", "these", "those", "it", "its", "as", "not", "but", "if", "when", "so",
+        "user", "assistant", "self", "prefers", "prefer", "preference", "likes", "like", "wants", "want",
+        "的", "了", "是", "在", "我", "你", "他", "她", "和", "与", "或", "也", "都", "就", "用户",
+    }
+)
 
-    def __init__(self, dim: int = 128):
+
+class LocalHashEmbedder:
+    """Deterministic stopword-filtered bag-of-tokens hashed embedding (zero external dependencies)."""
+
+    def __init__(self, dim: int = 256):
         self.dim = dim
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         out: list[list[float]] = []
         for text in texts:
             vec = [0.0] * self.dim
-            for tok in tokenize(text):
+            toks = [t for t in tokenize(text) if t not in _HASH_STOPWORDS and len(t) >= 2]
+            if not toks:
+                toks = tokenize(text)
+            for tok in toks:
                 h = int(hashlib.md5(tok.encode("utf-8")).hexdigest(), 16)
                 idx = h % self.dim
                 sign = 1.0 if (h >> 8) & 1 else -1.0

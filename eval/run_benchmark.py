@@ -24,6 +24,7 @@ Closes ALL Codex Round-3 Gate 0 Blockers:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from du_dhg import (
+    CodexCLIClient,
     DUDHGBank,
     DUDHGConfig,
     DUDHGWriter,
@@ -51,7 +53,13 @@ from du_dhg import (
     extract_json_object,
 )
 from du_dhg.llm_clients import dot_product
-from du_dhg.prompts import ATOMIC_WRITER_PROMPT, BRIDGE_VERIFIER_PROMPT
+from du_dhg.prompts import (
+    ATOMIC_WRITER_PROMPT,
+    BEHAVIORAL_LOG_DISTILL_HINT,
+    BRIDGE_VERIFIER_PROMPT,
+    SEMANTIC_SCOPE_BATCH_COMPARATOR_PROMPT,
+    SESSION_BATCH_WRITER_PROMPT,
+)
 from eval.splits import (
     assert_split_clean,
     compute_units_snapshot_sha256,
@@ -399,9 +407,11 @@ def _compute_cache_key_sha256(
     model_id: str,
     disable_bridge: bool,
     cfg: DUDHGConfig,
+    retriever_backend: str = "service",
+    ingest_mode: str = "unit",
 ) -> str:
     payload = {
-        "schema_version": "du-dhg-v3.4",
+        "schema_version": "du-dhg-v4.1",
         "case_id": str(case.get("case_id", "")),
         "user_id": str(case.get("user_id", "")),
         "domain": str(case.get("domain", "")),
@@ -424,8 +434,11 @@ def _compute_cache_key_sha256(
         "backend": backend,
         "model_id": model_id,
         "enable_thinking": cfg.enable_thinking,
-        "retriever_url": cfg.retriever_url if backend != "offline" else "local_hash_bm25",
+        "ingest_mode": ingest_mode,
+        "retriever_url": cfg.retriever_url if retriever_backend == "service" else "local_hash_bm25",
         "writer_prompt_sha256": hashlib.sha256(ATOMIC_WRITER_PROMPT.encode("utf-8")).hexdigest(),
+        "session_writer_prompt_sha256": hashlib.sha256(SESSION_BATCH_WRITER_PROMPT.encode("utf-8")).hexdigest(),
+        "batch_comparator_prompt_sha256": hashlib.sha256(SEMANTIC_SCOPE_BATCH_COMPARATOR_PROMPT.encode("utf-8")).hexdigest(),
         "bridge_prompt_sha256": hashlib.sha256(BRIDGE_VERIFIER_PROMPT.encode("utf-8")).hexdigest(),
         "prewrite_top_atoms": cfg.prewrite_top_atoms,
         "prewrite_recent_l1": cfg.prewrite_recent_l1,
@@ -436,6 +449,8 @@ def _compute_cache_key_sha256(
         "supersede_gate": cfg.supersede_gate,
         "disable_bridge": disable_bridge,
         "use_semantic_scope_comparator": cfg.use_semantic_scope_comparator,
+        "scope_comparator_use_batch": cfg.scope_comparator_use_batch,
+        "scope_comparator_batch_size": cfg.scope_comparator_batch_size,
         "scope_recall_top_m": cfg.scope_recall_top_m,
         "session_batch_max_chars": cfg.session_batch_max_chars,
         "bridge_kr": cfg.bridge_kr,
@@ -443,6 +458,8 @@ def _compute_cache_key_sha256(
         "bridge_global_verify_cap": cfg.bridge_global_verify_cap,
         "bridge_min_support_conf": cfg.bridge_min_support_conf,
     }
+    if any(u.get("unit_type") == "log" for u in units):
+        payload["log_distill_hint_sha256"] = hashlib.sha256(BEHAVIORAL_LOG_DISTILL_HINT.encode("utf-8")).hexdigest()
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -685,12 +702,28 @@ def _parse_pal_judge_entry(entry: Any) -> tuple[float | None, str]:
     return round(50.0 * (v1 + v2), 2), "ok"
 
 
-def _build_judge_client(judge_backend: str, judge_model: str | None, judge_base_url: str | None) -> Any:
-    """Construct independent Judge client properly supporting BOTH vLLM host:port URLs AND OpenAI API URLs."""
+def _build_judge_client(
+    judge_backend: str,
+    judge_model: str | None,
+    judge_base_url: str | None,
+    *,
+    codex_bin: str | None = None,
+    codex_home: str | None = None,
+    codex_reasoning_effort: str = "low",
+) -> Any:
+    """Construct independent Judge client supporting vLLM, OpenAI API, and local Codex CLI."""
     j_cfg = DUDHGConfig()
+    if codex_bin:
+        j_cfg.codex_bin = codex_bin
+    if codex_home:
+        j_cfg.codex_home = codex_home
+    j_cfg.codex_reasoning_effort = codex_reasoning_effort
     if judge_model:
         j_cfg.api_model = judge_model
         j_cfg.vllm_model = judge_model
+        j_cfg.codex_model = judge_model
+    if judge_backend == "codex_cli":
+        return CodexCLIClient(j_cfg)
     if judge_base_url:
         if judge_backend == "vllm":
             parsed = urllib.parse.urlparse(judge_base_url if "://" in judge_base_url else f"http://{judge_base_url}")
@@ -709,13 +742,22 @@ def run_benchmark_suite(
     arms: list[str],
     out_dir: Path,
     backend: str = "vllm",
+    retriever_backend: str = "auto",  # "auto" | "service" | "local"
     task_mode: str = "mcq",
     benchmark: str = "unified",
     split: str = "dev",
     disable_bridge: bool = False,
+    bridge_verify_cap: int | None = None,
     ingest_mode: str = "unit",  # "unit" (Gate 0 compat) | "session" (DU-DHG v4 batching, 5x-8x fewer calls)
+    session_batch_max_chars: int = 6000,
     use_semantic_comparator: bool = False,
+    adjudicate_mode: str = "auto",  # "auto" | "shared_pairwise" | "graph_edges"
     log_writer_traces: bool = False,
+    codex_bin: str | None = None,
+    codex_home: str | None = None,
+    codex_model: str | None = None,
+    codex_reasoning_effort: str = "low",
+    workers: int = 1,
     bank_cache_dir: Path | None = None,
     gold_map: dict[str, Any] | None = None,
     max_context_chars: int = 12000,
@@ -749,6 +791,8 @@ def run_benchmark_suite(
         raise ValueError(f"Unsupported output_truncation_policy={output_truncation_policy!r}")
     if pal_judge_protocol not in ("official_single", "blind_multi_arm"):
         raise ValueError(f"Unsupported pal_judge_protocol={pal_judge_protocol!r}")
+    if retriever_backend not in ("auto", "service", "local"):
+        raise ValueError(f"Unsupported retriever_backend={retriever_backend!r}")
 
     assert_split_clean(
         cases,
@@ -770,13 +814,30 @@ def run_benchmark_suite(
 
     cfg = cfg_override or DUDHGConfig(
         bridge_enabled=not disable_bridge,
+        session_batch_max_chars=session_batch_max_chars,
         use_semantic_scope_comparator=use_semantic_comparator,
         log_writer_traces=log_writer_traces,
         max_context_chars=max_context_chars,
         max_context_tokens=evidence_token_budget,
     )
+    if codex_bin:
+        cfg.codex_bin = codex_bin
+    if codex_home:
+        cfg.codex_home = codex_home
+    if codex_model:
+        cfg.codex_model = codex_model
+    if codex_reasoning_effort:
+        cfg.codex_reasoning_effort = codex_reasoning_effort
     if evidence_token_budget is not None:
         cfg.max_context_tokens = evidence_token_budget
+    if bridge_verify_cap is not None:
+        cfg.bridge_global_verify_cap = int(bridge_verify_cap)
+
+    eff_retriever = (
+        ("local" if backend in ("offline", "codex_cli") else "service")
+        if retriever_backend == "auto"
+        else retriever_backend
+    )
 
     llm_cli: Any = llm_client_override
     judge_cli: Any = judge_client_override
@@ -789,18 +850,35 @@ def run_benchmark_suite(
         model_id = "offline"
     else:
         if llm_cli is None:
-            llm_cli = VLLMClient(cfg) if backend == "vllm" else OpenAIChatClient(cfg)
+            if backend == "vllm":
+                llm_cli = VLLMClient(cfg)
+            elif backend == "codex_cli":
+                llm_cli = CodexCLIClient(cfg)
+            else:
+                llm_cli = OpenAIChatClient(cfg)
         if judge_cli is None:
             judge_cli = llm_cli
         if embed_fn_override is not None and rerank_fn_override is not None:
             embed_fn = embed_fn_override
             rerank_fn = rerank_fn_override
+        elif eff_retriever == "local":
+            if cfg_override is None:
+                cfg.scope_recall_min_sim = max(cfg.scope_recall_min_sim, 0.35)
+            embedder = LocalHashEmbedder()
+            reranker = LocalBM25Reranker()
+            embed_fn = embed_fn_override or embedder.embed
+            rerank_fn = rerank_fn_override or reranker.rerank
         else:
             ret_cli = RetrieverServiceClient(cfg.retriever_url)
             embed_fn = embed_fn_override or ret_cli.embed
             rerank_fn = rerank_fn_override or ret_cli.rerank
         gen_fn = llm_cli.generate
-        model_id = cfg.vllm_model if backend == "vllm" else cfg.api_model
+        if backend == "vllm":
+            model_id = cfg.vllm_model
+        elif backend == "codex_cli":
+            model_id = cfg.codex_model or "codex-default"
+        else:
+            model_id = cfg.api_model
 
     # Upfront Judge pre-flight check (never silently skip `--run-blind-judge`!)
     if run_blind_judge:
@@ -825,6 +903,7 @@ def run_benchmark_suite(
     needs_nobridge_bank = "3a_no_bridge_graph" in arms
     per_arm_rows: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
     bank_hashes: dict[str, str] = {}
+    bank_stats_by_case: dict[str, dict[str, Any]] = {}
     same_seeds_checks: dict[str, bool] = {}
 
     def _get_or_build_bank(
@@ -841,6 +920,8 @@ def run_benchmark_suite(
             model_id=model_id,
             disable_bridge=(disable_bridge or use_nobridge),
             cfg=cfg_nobridge if use_nobridge else cfg,
+            retriever_backend=eff_retriever,
+            ingest_mode=ingest_mode,
         )
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id)
         suffix = "nobridge" if (disable_bridge or use_nobridge) else "full"
@@ -861,6 +942,25 @@ def run_benchmark_suite(
                     return loaded, round((time.perf_counter() - t0) * 1000.0, 2), cache_key
 
         bank = DUDHGBank(domain=case.get("domain", benchmark), user_id=case_id)
+        partial_file = cache_file.with_suffix(".partial.json") if cache_file else None
+        if partial_file and partial_file.exists():
+            try:
+                p_obj = json.loads(partial_file.read_text(encoding="utf-8"))
+                p_meta = p_obj.get("_cache_meta") or {}
+                if p_meta.get("cache_key_sha256") == cache_key:
+                    bank = DUDHGBank.from_dict(p_obj)
+            except Exception:
+                pass
+
+        def _save_partial(cur_bank: DUDHGBank) -> None:
+            if not partial_file:
+                return
+            p_payload = cur_bank.to_dict(include_vecs=True)
+            p_payload["_cache_meta"] = {"cache_key_sha256": cache_key, "case_id": case_id}
+            tmp_p = partial_file.with_suffix(".partial.tmp")
+            tmp_p.write_text(json.dumps(p_payload, ensure_ascii=False), encoding="utf-8")
+            tmp_p.replace(partial_file)
+
         active_writer = writer_nobridge if use_nobridge else writer_full
         if ingest_mode == "session" and not any(u.get("structured_override") is not None for u in units):
             raw_objs = [
@@ -868,23 +968,18 @@ def run_benchmark_suite(
                     source_id=u["source_id"],
                     text=u["text"],
                     timestamp=u.get("timestamp", ""),
-                    session_id=u.get("session_id", ""),
+                    session_id=u.get("session_id") or "",
                     speaker=u.get("speaker", "user"),
                     unit_type=u.get("unit_type", "dialogue"),
                 )
                 for u in units
             ]
-            # Group contiguous units sharing the same session_id (or default single stream)
-            sess_groups: list[list[RawUnit]] = []
-            for ro in raw_objs:
-                if sess_groups and ro.session_id and sess_groups[-1][0].session_id == ro.session_id:
-                    sess_groups[-1].append(ro)
-                elif sess_groups and not ro.session_id and not sess_groups[-1][0].session_id:
-                    sess_groups[-1].append(ro)
-                else:
-                    sess_groups.append([ro])
-            for grp in sess_groups:
-                active_writer.ingest_session(bank, grp, speaker_name=case.get("speaker_name", "user"))
+            active_writer.ingest_session(
+                bank,
+                raw_objs,
+                speaker_name=case.get("speaker_name", "user"),
+                checkpoint_cb=_save_partial if partial_file else None,
+            )
         else:
             for u in units:
                 active_writer.ingest_unit(
@@ -893,7 +988,7 @@ def run_benchmark_suite(
                         source_id=u["source_id"],
                         text=u["text"],
                         timestamp=u.get("timestamp", ""),
-                        session_id=u.get("session_id", ""),
+                        session_id=u.get("session_id") or "",
                         speaker=u.get("speaker", "user"),
                         unit_type=u.get("unit_type", "dialogue"),
                     ),
@@ -911,23 +1006,50 @@ def run_benchmark_suite(
                 "unit_source_ids": [u["source_id"] for u in units],
             }
             cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            if partial_file and partial_file.exists():
+                partial_file.unlink(missing_ok=True)
         return bank, round((time.perf_counter() - t0) * 1000.0, 2), cache_key
 
-    for idx, case in enumerate(cases):
+    def _process_one_case(idx: int, case: dict[str, Any]) -> tuple[int, str, dict[str, dict[str, Any]], str | None, dict[str, Any] | None, bool | None]:
         case_id = str(case.get("case_id", f"case_{idx:04d}"))
         units = case.get("history_units") or case.get("units") or []
 
         shared_bank: DUDHGBank | None = None
         write_ms = 0.0
         shared_bank_hash = ""
+        case_bank_stats: dict[str, Any] | None = None
         if needs_full_bank:
             shared_bank, write_ms, _ = _get_or_build_bank(case, units, use_nobridge=False)
             shared_bank_hash = shared_bank.content_hash()
-            bank_hashes[case_id] = shared_bank_hash
+            bstats = dict(shared_bank.stats)
+            case_bank_stats = {
+                "raw_units": len(shared_bank.raw_units),
+                "atoms": len(shared_bank.atoms),
+                "active_atoms": sum(1 for a in shared_bank.atoms.values() if a.status == "active"),
+                "nodes": len(shared_bank.nodes),
+                "active_nodes": sum(1 for n in shared_bank.nodes.values() if n.support_bit == 1 and n.temporal_active),
+                "derived_nodes": sum(1 for n in shared_bank.nodes.values() if n.derived),
+                "scope_edges": len(shared_bank.scope_edges),
+                "state_edges": len(shared_bank.state_edges),
+                "writer_llm_calls": int(bstats.get("writer_llm_calls", 0)),
+                "comparator_llm_calls": int(bstats.get("comparator_llm_calls", 0)),
+                "scope_pairs_compared": int(bstats.get("scope_pairs_compared", 0)),
+                "scope_pairs_orthogonal": int(bstats.get("scope_pairs_orthogonal", 0)),
+                "bridge_candidates_verified": int(bstats.get("bridge_candidates_verified", 0)),
+                "write_ms": write_ms,
+            }
             if log_writer_traces and shared_bank.writer_traces:
                 safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", case_id)
                 (out_dir / f"{safe_name}_writer_traces.json").write_text(
                     json.dumps(shared_bank.writer_traces, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            if backend != "offline":
+                st = case_bank_stats
+                print(
+                    f"[case {idx + 1}/{len(cases)}] {case_id} bank ready ({write_ms:.0f}ms): "
+                    f"units={st['raw_units']} w_calls={st['writer_llm_calls']} cmp_calls={st['comparator_llm_calls']} "
+                    f"atoms={st['active_atoms']} nodes={st['active_nodes']} derived={st['derived_nodes']} edges={st['scope_edges']}",
+                    flush=True,
                 )
 
         nobridge_bank: DUDHGBank | None = None
@@ -936,6 +1058,7 @@ def run_benchmark_suite(
             nobridge_bank, nobridge_write_ms, _ = _get_or_build_bank(case, units, use_nobridge=True)
 
         seeds_by_arm: dict[str, list[str]] = {}
+        rows_for_case: dict[str, dict[str, Any]] = {}
 
         for arm in arms:
             # Pin ONE SINGLE server port for ALL calls of this (case, arm):
@@ -1020,7 +1143,11 @@ def run_benchmark_suite(
                     case["query"],
                     query_scope=case.get("query_scope") or {},
                     arm=arm,
-                    adjudicate_mode="shared_pairwise",
+                    adjudicate_mode=(
+                        ("graph_edges" if use_semantic_comparator else "shared_pairwise")
+                        if adjudicate_mode == "auto"
+                        else adjudicate_mode
+                    ),
                 )
                 seeds_by_arm[arm] = list(ret.seed_node_ids)
                 asm = assembler.assemble(shared_bank, ret, token_count_fn=tok_fn)
@@ -1201,39 +1328,69 @@ def run_benchmark_suite(
                 gold_letter = str(gold_map[case_id]["gold_letter"]).strip().upper()
                 is_correct = (pred_choice == gold_letter) if eval_status == "ok" else False
 
-            per_arm_rows[arm].append(
-                {
-                    "case_id": case_id,
-                    "arm": arm,
-                    "selected_source_ids": ctx_info["selected_source_ids"],
-                    "context_chars": ctx_info["context_chars"],
-                    "evidence_tokens": evidence_tokens,
-                    "evidence_budget_violation": evidence_budget_violation,
-                    "expansion_ops": expansion_ops,
-                    "write_ms": arm_write_ms,
-                    "retrieve_ms": retrieve_ms,
-                    "generate_ms": generate_ms,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "tokenized_precheck": tokenized_precheck,
-                    "server_max_model_len": server_max_model_len,
-                    "effective_window": effective_window,
-                    "finish_reason": finish_reason,
-                    "input_truncation_violation": input_truncation_violation,
-                    "output_length_truncated": output_length_truncated,
-                    "truncation_violation": input_truncation_violation,
-                    "truncation_reasons": truncation_reasons,
-                    "eval_status": eval_status,
-                    "answer": answer_text,
-                    "pred_choice": pred_choice,
-                    "gold_letter": gold_letter,
-                    "is_correct": is_correct,
-                    **extra_meta,
-                }
-            )
+            rows_for_case[arm] = {
+                "case_id": case_id,
+                "arm": arm,
+                "selected_source_ids": ctx_info["selected_source_ids"],
+                "context_chars": ctx_info["context_chars"],
+                "evidence_tokens": evidence_tokens,
+                "evidence_budget_violation": evidence_budget_violation,
+                "expansion_ops": expansion_ops,
+                "write_ms": arm_write_ms,
+                "retrieve_ms": retrieve_ms,
+                "generate_ms": generate_ms,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "tokenized_precheck": tokenized_precheck,
+                "server_max_model_len": server_max_model_len,
+                "effective_window": effective_window,
+                "finish_reason": finish_reason,
+                "input_truncation_violation": input_truncation_violation,
+                "output_length_truncated": output_length_truncated,
+                "truncation_violation": input_truncation_violation,
+                "truncation_reasons": truncation_reasons,
+                "eval_status": eval_status,
+                "answer": answer_text,
+                "pred_choice": pred_choice,
+                "gold_letter": gold_letter,
+                "is_correct": is_correct,
+                **extra_meta,
+            }
 
+        same_seeds_val: bool | None = None
         if "3b_group" in seeds_by_arm and "arm_4_graph" in seeds_by_arm:
-            same_seeds_checks[case_id] = (seeds_by_arm["3b_group"] == seeds_by_arm["arm_4_graph"])
+            same_seeds_val = (seeds_by_arm["3b_group"] == seeds_by_arm["arm_4_graph"])
+        if backend != "offline" and task_mode == "mcq":
+            print(
+                f"[done {idx + 1}/{len(cases)}] {case_id}: "
+                + ", ".join(f"{a}={rows_for_case[a]['pred_choice']}/{'OK' if rows_for_case[a]['is_correct'] else 'X'}" for a in arms),
+                flush=True,
+            )
+        elif backend != "offline" and task_mode != "retrieve_only":
+            print(
+                f"[done {idx + 1}/{len(cases)}] {case_id}: "
+                + ", ".join(f"{a}={len(rows_for_case[a].get('answer', ''))}ch" for a in arms),
+                flush=True,
+            )
+        return idx, case_id, rows_for_case, (shared_bank_hash or None), case_bank_stats, same_seeds_val
+
+    eff_workers = max(1, int(workers))
+    if eff_workers > 1 and len(cases) > 1:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(cases))) as ex:
+            case_results = list(ex.map(lambda pair: _process_one_case(pair[0], pair[1]), enumerate(cases)))
+    else:
+        case_results = [_process_one_case(idx, case) for idx, case in enumerate(cases)]
+
+    case_results.sort(key=lambda x: x[0])
+    for _, case_id, rows_for_case, sb_hash, cb_stats, same_seeds_val in case_results:
+        for arm in arms:
+            per_arm_rows[arm].append(rows_for_case[arm])
+        if sb_hash:
+            bank_hashes[case_id] = sb_hash
+        if cb_stats is not None:
+            bank_stats_by_case[case_id] = cb_stats
+        if same_seeds_val is not None:
+            same_seeds_checks[case_id] = same_seeds_val
 
     # PERSIST PER-ARM PREDICTIONS IMMEDIATELY BEFORE RUNNING JUDGE (so Judge transport errors NEVER lose predictions!)
     for arm, rows in per_arm_rows.items():
@@ -1284,13 +1441,14 @@ def run_benchmark_suite(
                     eligible_labels.append((label, arm_name))
 
             if pal_judge_protocol == "official_single":
-                for label, arm_name in eligible_labels:
-                    ans = per_arm_rows[arm_name][c_idx]["answer"]
+                def _grade_single(item: tuple[str, str]) -> tuple[str, str, float | None, str, dict[str, Any] | None]:
+                    lbl, aname = item
+                    ans = per_arm_rows[aname][c_idx]["answer"]
                     j_prompt = (
                         f"User Query: {case['query']}\n"
                         f"Ground-Truth Requirement 1 (req_1): {req_1}\n"
                         f"Ground-Truth Requirement 2 (req_2): {req_2}\n\n"
-                        f"### Assistant Restated Requirements ({label})\n{ans}"
+                        f"### Assistant Restated Requirements ({lbl})\n{ans}"
                     )
                     try:
                         j_txt, _ = judge_cli.generate(
@@ -1305,7 +1463,15 @@ def run_benchmark_suite(
                     except Exception as exc:
                         j_obj = None
                         sc, j_status = None, f"transport_error:{type(exc).__name__}:{exc}"
+                    return lbl, aname, sc, j_status, j_obj
 
+                if eff_workers > 1 and len(eligible_labels) > 1:
+                    with ThreadPoolExecutor(max_workers=min(eff_workers, len(eligible_labels))) as ex:
+                        graded_list = list(ex.map(_grade_single, eligible_labels))
+                else:
+                    graded_list = [_grade_single(it) for it in eligible_labels]
+
+                for label, arm_name, sc, j_status, j_obj in graded_list:
                     if sc is None:
                         judge_failures[arm_name] += 1
                         unblinded[arm_name] = {"label": label, "score": None, "judge_status": j_status}
@@ -1433,11 +1599,40 @@ def run_benchmark_suite(
             "unique_bank_hashes": len(arm_hashes),
         }
 
+    v4_telemetry: dict[str, Any] = {}
+    if bank_stats_by_case:
+        vals = list(bank_stats_by_case.values())
+        tot_units = sum(v["raw_units"] for v in vals)
+        tot_wcalls = sum(v["writer_llm_calls"] for v in vals)
+        tot_ccalls = sum(v["comparator_llm_calls"] for v in vals)
+        tot_pairs = sum(v["scope_pairs_compared"] for v in vals)
+        tot_orth = sum(v["scope_pairs_orthogonal"] for v in vals)
+        tot_bridge = sum(v["bridge_candidates_verified"] for v in vals)
+        v4_telemetry = {
+            "total_raw_units": tot_units,
+            "total_writer_llm_calls": tot_wcalls,
+            "writer_call_compression_ratio": round(tot_units / tot_wcalls, 2) if tot_wcalls else None,
+            "total_comparator_llm_calls": tot_ccalls,
+            "total_scope_pairs_compared": tot_pairs,
+            "total_scope_pairs_orthogonal": tot_orth,
+            "orthogonal_filter_rate": round(tot_orth / tot_pairs, 4) if tot_pairs else None,
+            "comparator_pairs_per_call": round(tot_pairs / tot_ccalls, 2) if tot_ccalls else None,
+            "total_bridge_candidates_verified": tot_bridge,
+            "mean_active_atoms": round(sum(v["active_atoms"] for v in vals) / len(vals), 2),
+            "mean_active_nodes": round(sum(v["active_nodes"] for v in vals) / len(vals), 2),
+            "mean_derived_nodes": round(sum(v["derived_nodes"] for v in vals) / len(vals), 2),
+            "mean_scope_edges": round(sum(v["scope_edges"] for v in vals) / len(vals), 2),
+        }
+
     summary = {
-        "version": "du-dhg-v3.4",
+        "version": "du-dhg-v4.1",
         "benchmark": benchmark,
         "split": split,
         "backend": backend,
+        "model_id": model_id,
+        "retriever_backend": eff_retriever,
+        "ingest_mode": ingest_mode,
+        "use_semantic_comparator": use_semantic_comparator,
         "task_mode": task_mode,
         "pal_judge_protocol": pal_judge_protocol if run_blind_judge else None,
         "disable_bridge": disable_bridge,
@@ -1448,6 +1643,8 @@ def run_benchmark_suite(
         "output_truncation_policy": output_truncation_policy,
         "n_cases": len(cases),
         "arms": arm_summaries,
+        "v4_telemetry": v4_telemetry,
+        "bank_stats": bank_stats_by_case,
         "bank_content_hashes": bank_hashes,
         "same_seeds_3b_vs_graph": same_seeds_checks,
     }
@@ -1456,16 +1653,24 @@ def run_benchmark_suite(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run end-to-end Gate 0 / Gate 2 DU-DHG v3.4 benchmark.")
+    parser = argparse.ArgumentParser(description="Run end-to-end Gate 0 / Gate 2 DU-DHG v4.1 benchmark.")
     parser.add_argument("--input", type=Path, required=True, help="Input JSON or JSONL visible cases.")
+    parser.add_argument("--options", type=Path, default=None, help="Optional separate MCQ options JSON mapping case_id -> options.")
     parser.add_argument("--gold", type=Path, default=None, help="Optional separate gold JSON mapping case_id -> label.")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory to write predictions and summary.")
     parser.add_argument("--bank-cache-dir", type=Path, default=None, help="Optional content-addressed bank cache dir.")
     parser.add_argument("--quarantine-manifest", type=Path, default=None, help="JSON manifest of quarantined dev/exposed IDs.")
     parser.add_argument("--allowed-manifest", type=Path, default=None, help="Frozen allowlist JSON of permitted holdout case IDs (+ optional snapshot hashes).")
     parser.add_argument("--expected-case-count", type=int, default=None, help="Optional strict expected case count (e.g. 60).")
-    parser.add_argument("--backend", choices=("vllm", "api", "offline"), default="vllm")
-    parser.add_argument("--judge-backend", choices=("same", "vllm", "api"), default="same")
+    parser.add_argument("--max-cases", type=int, default=None, help="Optional case limit for split='dev' smoke runs (forbidden in holdout).")
+    parser.add_argument("--backend", choices=("vllm", "api", "codex_cli", "offline"), default="vllm")
+    parser.add_argument("--retriever-backend", choices=("auto", "service", "local"), default="auto")
+    parser.add_argument("--codex-bin", type=str, default=None, help="Optional path to local codex CLI binary.")
+    parser.add_argument("--codex-home", type=str, default=None, help="Optional CODEX_HOME directory (e.g. ~/.codex-cli for relay config).")
+    parser.add_argument("--codex-model", type=str, default=None, help="Optional model override passed to `codex exec -m`.")
+    parser.add_argument("--codex-reasoning-effort", type=str, default="low", help="Codex reasoning effort (low/medium/high).")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent case/judge worker threads (default 1).")
+    parser.add_argument("--judge-backend", choices=("same", "vllm", "api", "codex_cli"), default="same")
     parser.add_argument("--judge-model", type=str, default=None, help="Optional dedicated Judge model ID.")
     parser.add_argument("--judge-base-url", type=str, default=None, help="Dedicated Judge URL (http://host:port for vLLM or OpenAI base URL).")
     parser.add_argument("--pal-judge-protocol", choices=("official_single", "blind_multi_arm"), default="official_single")
@@ -1479,8 +1684,10 @@ def main() -> None:
         help="Comma-separated arms from: " + ",".join(SUPPORTED_ARMS),
     )
     parser.add_argument("--disable-bridge", action="store_true", help="Ablate Mode-A pre-write bridging.")
+    parser.add_argument("--bridge-verify-cap", type=int, default=None, help="Optional cap on bridge verifier calls per window/unit.")
     parser.add_argument("--ingest-mode", choices=("unit", "session"), default="unit", help="Write granularity: per-unit or v4 session-window batching.")
-    parser.add_argument("--use-semantic-comparator", action="store_true", help="Enable v4 LLM SemanticScopeComparator for open-domain edge construction.")
+    parser.add_argument("--session-batch-max-chars", type=int, default=6000, help="Max characters per v4 session-batch writer window.")
+    parser.add_argument("--use-semantic-comparator", action="store_true", help="Enable v4.1 1-to-M batched LLM SemanticScopeComparator.")
     parser.add_argument("--log-writer-traces", action="store_true", help="Export writer traces for Hook 1 distillation.")
     parser.add_argument("--allow-diagnostic-overrides", action="store_true", help="Allow structured_override/external query_scope in dev diagnostics ONLY.")
     parser.add_argument("--max-context-chars", type=int, default=12000)
@@ -1495,12 +1702,30 @@ def main() -> None:
     args = parser.parse_args()
 
     cases = _load_cases(args.input)
+    if args.max_cases is not None:
+        if args.split == "holdout":
+            raise ValueError("DATA CONTRACT VIOLATION: `--max-cases` is forbidden in `split='holdout'`!")
+        cases = cases[: max(0, int(args.max_cases))]
+    if args.options and args.options.exists():
+        opt_map = json.loads(args.options.read_text(encoding="utf-8"))
+        for c in cases:
+            cid = str(c.get("case_id", ""))
+            entry = opt_map.get(cid)
+            if isinstance(entry, dict):
+                c["options"] = entry["options"] if isinstance(entry.get("options"), dict) else entry
     gold_map = json.loads(args.gold.read_text(encoding="utf-8")) if args.gold and args.gold.exists() else None
     allowed_ids, allowed_snaps = _load_allowed_manifest(args.allowed_manifest) if args.allowed_manifest else (None, None)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
 
     judge_override = (
-        _build_judge_client(args.judge_backend, args.judge_model, args.judge_base_url)
+        _build_judge_client(
+            args.judge_backend,
+            args.judge_model,
+            args.judge_base_url,
+            codex_bin=args.codex_bin,
+            codex_home=args.codex_home,
+            codex_reasoning_effort=args.codex_reasoning_effort,
+        )
         if args.judge_backend != "same"
         else None
     )
@@ -1510,13 +1735,21 @@ def main() -> None:
         arms=arms,
         out_dir=args.out_dir,
         backend=args.backend,
+        retriever_backend=args.retriever_backend,
         task_mode=args.task_mode,
         benchmark=args.benchmark,
         split=args.split,
         disable_bridge=args.disable_bridge,
+        bridge_verify_cap=args.bridge_verify_cap,
         ingest_mode=args.ingest_mode,
+        session_batch_max_chars=args.session_batch_max_chars,
         use_semantic_comparator=args.use_semantic_comparator,
         log_writer_traces=args.log_writer_traces,
+        codex_bin=args.codex_bin,
+        codex_home=args.codex_home,
+        codex_model=args.codex_model,
+        codex_reasoning_effort=args.codex_reasoning_effort,
+        workers=args.workers,
         bank_cache_dir=args.bank_cache_dir,
         gold_map=gold_map,
         max_context_chars=args.max_context_chars,
@@ -1536,7 +1769,7 @@ def main() -> None:
         expected_case_count=args.expected_case_count,
         judge_client_override=judge_override,
     )
-    print(json.dumps(summary["arms"], ensure_ascii=False, indent=2))
+    print(json.dumps({"arms": summary["arms"], "v4_telemetry": summary["v4_telemetry"]}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

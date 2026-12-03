@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.env
+.env.*
 outputs/
 pilot_data/
 pilot_outputs/

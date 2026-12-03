@@ -22,7 +22,12 @@ from typing import Any
 from .config import DUDHGConfig
 from .llm_clients import dot_product, extract_json_object
 from .maintenance import MaintenanceReport, evaluate_hyperedge, narrow_atom_condition, recompute_node, retract_atom
-from .prompts import ATOMIC_WRITER_PROMPT, BRIDGE_VERIFIER_PROMPT, SESSION_BATCH_WRITER_PROMPT
+from .prompts import (
+    ATOMIC_WRITER_PROMPT,
+    BEHAVIORAL_LOG_DISTILL_HINT,
+    BRIDGE_VERIFIER_PROMPT,
+    SESSION_BATCH_WRITER_PROMPT,
+)
 from .schema import (
     EPISTEMIC_TYPES,
     INTERACTION_TYPES,
@@ -43,7 +48,13 @@ from .schema import (
     normalize_key,
     raw_fact_spans,
 )
-from .scope_algebra import ScopeCompareFn, SemanticScopeComparator, decide_node_pair_relation, recall_scope_candidates
+from .scope_algebra import (
+    ScopeBatchCompareFn,
+    ScopeCompareFn,
+    SemanticScopeComparator,
+    decide_node_pair_relation,
+    recall_scope_candidates,
+)
 
 GenerateFn = Callable[..., tuple[str, str]]
 EmbedFn = Callable[[list[str]], list[list[float]]]
@@ -62,6 +73,7 @@ class DUDHGWriter:
         cfg: DUDHGConfig | None = None,
         json_mode: bool = True,
         scope_comparator_fn: ScopeCompareFn | None = None,
+        scope_batch_comparator_fn: ScopeBatchCompareFn | None = None,
     ):
         self.generate_fn = generate_fn
         self.embed_fn = embed_fn
@@ -71,7 +83,10 @@ class DUDHGWriter:
         self.scope_comparator = SemanticScopeComparator(
             generate_fn=(generate_fn if self.cfg.use_semantic_scope_comparator else None),
             compare_fn=scope_comparator_fn,
+            batch_compare_fn=scope_batch_comparator_fn,
             json_mode=json_mode,
+            batch_size=self.cfg.scope_comparator_batch_size,
+            use_batch=self.cfg.scope_comparator_use_batch,
         )
 
     def ingest_session(
@@ -83,6 +98,7 @@ class DUDHGWriter:
         speaker_aliases: tuple[str, ...] = (),
         structured_override: dict[str, Any] | None = None,
         bridge_verifier_fn: Callable[[AtomicFact, list[AtomicFact], list[str]], dict[str, Any] | None] | None = None,
+        checkpoint_cb: Callable[[DUDHGBank], None] | None = None,
     ) -> dict[str, Any]:
         """DU-DHG v4 Module 2 — Session / Window Batch Ingestion (5x-8x fewer offline LLM calls!).
 
@@ -115,12 +131,23 @@ class DUDHGWriter:
         all_nodes: list[str] = []
         all_derived: list[str] = []
         units_done = 0
+        has_log_units = any(r.unit_type == "log" for r in raw_list)
 
-        for win in windows:
+        for win_idx, win in enumerate(windows):
+            # Idempotent resume: skip windows whose units are already completely ingested!
+            if all((r.source_id in bank.raw_by_id and r.source_id in bank.unit_meta) for r in win):
+                units_done += len(win)
+                continue
             if structured_override is not None:
                 win_obj = structured_override
             else:
-                win_text = "\n\n".join(f"[{r.source_id}] ({r.timestamp}):\n{r.text[:2000]}" for r in win)
+                per_unit_cap = max(5500, self.cfg.session_batch_max_chars)
+                win_text = "\n\n".join(
+                    f"[{r.source_id}]"
+                    + (f" (session={r.session_id}, ts={r.timestamp})" if r.session_id else f" ({r.timestamp})")
+                    + f":\n{r.text[:per_unit_cap]}"
+                    for r in win
+                )
                 related = self._top_related_atoms(bank, self.embed_fn([win_text[:3000]])[0], k=self.cfg.prewrite_top_atoms)
                 atom_lines = (
                     "\n".join(
@@ -129,9 +156,10 @@ class DUDHGWriter:
                     )
                     or "(None yet)"
                 )
+                distill_block = f"\n\n{BEHAVIORAL_LOG_DISTILL_HINT}" if has_log_units else ""
                 prompt = (
                     f"User Name: {speaker_name}\n"
-                    f"Existing Related Active Atoms:\n{atom_lines}\n\n"
+                    f"Existing Related Active Atoms:\n{atom_lines}{distill_block}\n\n"
                     f"Session Window ({len(win)} units):\n{win_text}\n\n"
                     f"Return valid JSON only."
                 )
@@ -139,11 +167,17 @@ class DUDHGWriter:
                     prompt,
                     system=SESSION_BATCH_WRITER_PROMPT,
                     temperature=0.0,
-                    max_tokens=1600,
+                    max_tokens=2200,
                     json_mode=self.json_mode,
                 )
                 bank.stats["writer_llm_calls"] = bank.stats.get("writer_llm_calls", 0) + 1
                 win_obj = extract_json_object(out_txt) or {"units": []}
+                if len(windows) > 1:
+                    print(
+                        f"  [ingest {bank.user_id}] win {win_idx + 1}/{len(windows)} ({len(win)} units) "
+                        f"-> extracted_units={len(win_obj.get('units') or [])}, cmp_calls={bank.stats.get('comparator_llm_calls', 0)}",
+                        flush=True,
+                    )
 
             by_rid: dict[str, dict[str, Any]] = {}
             for entry in (win_obj.get("units") or []):
@@ -170,6 +204,8 @@ class DUDHGWriter:
                 all_atoms.extend(res.get("atoms_created") or [])
                 all_nodes.extend(res.get("nodes_created") or [])
                 all_derived.extend(res.get("derived_nodes") or [])
+            if checkpoint_cb is not None:
+                checkpoint_cb(bank)
 
         bank.stats["sessions_ingested"] = bank.stats.get("sessions_ingested", 0) + 1
         return {
@@ -323,6 +359,8 @@ class DUDHGWriter:
             owner = str(a_dict.get("owner", "self")).strip().lower()
             if owner in ("user", "me", "speaker", "primary_user"):
                 owner = "self"
+            elif owner in ("other", "third_party", "other_person", "someone_else"):
+                owner = "other_in_text"
             elif owner not in OWNER_TYPES:
                 owner = "self"
             owner_name = str(a_dict.get("owner_name", speaker_name or "user"))[:60]
@@ -332,10 +370,10 @@ class DUDHGWriter:
                     itype = "user_editing_own_text"
                     bank.unit_meta[sid]["interaction_type"] = itype
 
-            raw_rk = str(a_dict.get("rule_kind", "fact")).strip().lower()
+            raw_rk = str(a_dict.get("rule_kind") or a_dict.get("kind") or "fact").strip().lower()
             if raw_rk in RULE_KINDS:
                 rule_kind = raw_rk
-            elif any(tok in raw_rk for tok in ("withdraw", "forget", "revoke")):
+            elif any(tok in raw_rk for tok in ("withdraw", "forget", "revoke", "retract")):
                 rule_kind = "withdrawal"
             elif any(tok in raw_rk for tok in ("constraint", "reject", "hard", "health", "medical", "limit", "forbid", "boundary", "conflict", "crisis")):
                 rule_kind = "hard_constraint"
@@ -738,15 +776,19 @@ class DUDHGWriter:
             candidate,
             candidate_vec=cand_vec,
             top_m=self.cfg.scope_recall_top_m,
+            min_sim=self.cfg.scope_recall_min_sim,
         )
 
-        # Evaluate each recalled peer once through the comparator
+        # DU-DHG v4.1: 1-to-M batched decomposed comparison (cuts LLM calls up to M-fold!)
+        batch_verdicts, cmp_llm_calls = self.scope_comparator.compare_batch(
+            recalled_peers, candidate, explicit_override=explicit_override
+        )
+        if cmp_llm_calls:
+            bank.stats["comparator_llm_calls"] = bank.stats.get("comparator_llm_calls", 0) + cmp_llm_calls
+
         pair_verdicts: list[tuple[ConditionalNode, str, str, str, str]] = []
-        for old_node in recalled_peers:
+        for old_node, action, src_id, dst_id, comp_reason in batch_verdicts:
             bank.stats["scope_pairs_compared"] = bank.stats.get("scope_pairs_compared", 0) + 1
-            action, src_id, dst_id, comp_reason = self.scope_comparator.compare(
-                old_node, candidate, explicit_override=explicit_override
-            )
             if action == "ORTHOGONAL":
                 bank.stats["scope_pairs_orthogonal"] = bank.stats.get("scope_pairs_orthogonal", 0) + 1
                 continue
@@ -972,11 +1014,17 @@ class DUDHGWriter:
             f"Candidate Premise Atoms:\n" + "\n".join(lines) + "\n\n"
             f"Determine whether their conjunction entails a concrete implicit constraint or preference."
         )
-        out_txt, _ = self.generate_fn(
-            prompt,
-            system=BRIDGE_VERIFIER_PROMPT,
-            temperature=0.0,
-            max_tokens=500,
-            json_mode=self.json_mode,
-        )
+        try:
+            out_txt, _ = self.generate_fn(
+                prompt,
+                system=BRIDGE_VERIFIER_PROMPT,
+                temperature=0.0,
+                max_tokens=500,
+                json_mode=self.json_mode,
+            )
+        except RuntimeError as exc:
+            if "blocked by our safety systems" in str(exc):
+                print(f"  [warn] safety-filtered bridge candidate skipped ({seed_atom.atom_id})", flush=True)
+                return None
+            raise
         return extract_json_object(out_txt)

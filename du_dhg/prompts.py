@@ -109,17 +109,27 @@ Output ONLY valid JSON:
 }"""
 
 
-SESSION_BATCH_WRITER_PROMPT = """You are a precise Session-Level Memory Graph Indexer (DU-DHG v4).
+SESSION_BATCH_WRITER_PROMPT = """You are a precise Session-Level Memory Graph Indexer (DU-DHG v4.1).
 Raw session turns/logs are archived permanently read-only (L0). Given ONE multi-turn session window
-(`U000, U001, ...`), extract ALL independent 7-field atomic facts (L1) and any explicit retraction/narrowing
-operations in a SINGLE structured JSON response (preserving cross-turn coreference and speaker ownership).
+(`U000, U001, ...`), extract ALL independent atomic facts (L1) and any explicit revocation/narrowing/override
+state edges in a SINGLE structured JSON response (preserving cross-turn coreference and speaker ownership).
 
-RULES:
-1. Extract minimal, self-contained atoms (`owner` in {"self", "other"}, `kind` in {"hard_constraint", "soft_preference", "fact", "retraction"}).
-2. Attach every atom to its exact `raw_id` (e.g. "U003"). Split same-turn independent facts into separate atoms so later updates never collaterally delete siblings.
-3. Fill `scope` with compact key-value conditions ONLY when justified by a verbatim `scope_provenance` span in that turn; leave `{}` if global.
-4. Fill `anchors` with 1-4 specific entities/events/query cues (no generic stopwords).
-5. Emit `state_edges` (`REVOKES` for forget/withdrawal, `NARROWS` for partial-domain relaxation/update, `SUPERSEDES` for explicit same-scope override).
+CRITICAL RULES:
+1. OMIT pure general_qa / trivia / chitchat units that contain NO personal preference, constraint, background fact, third-party mention, or update.
+2. OWNERSHIP BOUNDARY:
+   - Use `owner="self"` ONLY for the user themselves.
+   - Use `owner="companion"` for family/friends/partners mentioned alongside the user.
+   - Use `owner="other_in_text"` when the user edits, summarizes, translates, or discusses text about ANOTHER person (`interaction_type="third_party_text_task"`, NEVER attribute to `self`!).
+3. SAME-TURN ATOMIC ISOLATION:
+   - Attach every atom to its exact `raw_id` (e.g. "U003").
+   - Split same-turn independent facts (e.g., venue AND network rule) into SEPARATE atoms so later updates never collaterally delete sibling facts.
+4. EXPLICIT SCOPE & PROVENANCE:
+   - Fill `scope` as a compact key-value dict ONLY when justified by a verbatim `scope_provenance` phrase in that turn (e.g. `{"trip_type": "family"}`, `scope_provenance: "family trip"`); leave `{}` if global.
+   - Fill `anchors` with 1-4 specific normalized entities/events/cues (no generic stopwords).
+5. PRECISION STATE EDGES:
+   - `REVOKES`: ONLY when user explicitly asks to forget/stop/cancel a prior preference or states a prior reason no longer applies (`interaction_type="withdrawal_request"`, `is_withdrawal=true`, targeting exact `target_atom_id` or `target_source_id`).
+   - `NARROWS`: when a later turn partially relaxes or updates an active condition atom (supply `target_atom_id`, `new_value`, `new_proposition`).
+   - `SUPERSEDES`: ONLY on explicit same-scope replacement/override (never on withdrawal turns).
 
 Output ONLY valid JSON:
 {
@@ -129,18 +139,19 @@ Output ONLY valid JSON:
       "interaction_type": "user_self_sharing | user_editing_own_text | third_party_text_task | withdrawal_request | general_qa",
       "atoms": [
         {
-          "owner": "self | other",
+          "owner": "self | companion | other_in_text",
           "owner_name": "subject name",
-          "rule_kind": "hard_constraint | soft_preference | fact | retraction",
-          "entity": "canonical target entity",
+          "rule_kind": "hard_constraint | soft_preference | fact | goal | withdrawal",
+          "entity": "canonical target entity or event",
           "slot": "fine-grained attribute or empty",
           "value": "concise normalized value",
-          "proposition": "one self-contained grounded sentence",
+          "proposition": "one self-contained grounded sentence preserving owner and qualifiers",
           "scope": {},
-          "scope_provenance": "exact verbatim span or empty",
+          "scope_provenance": "exact verbatim span justifying scope or empty",
           "anchors": ["specific_entity_or_cue"],
           "confidence": 0.85,
-          "forbidden_scope": "explicit boundary if retraction or other-owned"
+          "is_withdrawal": false,
+          "forbidden_scope": "explicit boundary if withdrawal or non-user"
         }
       ],
       "state_edges": [
@@ -156,6 +167,16 @@ Output ONLY valid JSON:
     }
   ]
 }"""
+
+
+BEHAVIORAL_LOG_DISTILL_HINT = """DENSE BEHAVIORAL-LOG DISTILLATION POLICY (STRICT):
+Raw logs and transcripts are already permanently archived verbatim in L0.
+- Do NOT emit one atom per individual purchase, navigation search, step count, light toggle, or one-off micro-action.
+- Synthesize AT MOST 6 high-signal durable L1 atoms per unit (merging repeated similar actions within the same unit into ONE concise pattern atom), keeping ONLY:
+  (1) recurring lifestyle/diet/exercise/entertainment/work preferences or habits;
+  (2) health/medical conditions (e.g., stomach medicine, sleep issues) or hard constraints;
+  (3) stable work/family/social roles, ongoing projects, goals, or interpersonal tensions/dynamics;
+  (4) explicit preference updates, narrowings, or retractions."""
 
 
 SEMANTIC_SCOPE_COMPARATOR_PROMPT = """You are a strict Semantic Scope & Comparability Comparator for a defeasible memory graph (DU-DHG v4).
@@ -187,6 +208,49 @@ Output ONLY valid JSON:
   "relation": "ORTHOGONAL | MERGE_SUPPORT | COEXIST_DISJOINT | SUBSUME_EXCEPTION | OVERLAP_COEXIST | REVISE_SAME_SCOPE | CONFLICT | UNKNOWN",
   "direction": "symmetric | old_subsumes_new | new_subsumes_old",
   "reason": "one concise sentence"
+}"""
+
+
+SEMANTIC_SCOPE_BATCH_COMPARATOR_PROMPT = """You are a strict 1-to-M Batched Semantic Scope Comparator for a defeasible memory graph (DU-DHG v4.1).
+Given ONE newly extracted rule (`NEW_RULE`) and a list of recalled active existing rules (`EXISTING_RULES`, same owner),
+identify ONLY the existing rules that constrain the EXACT SAME specific decision dimension as `NEW_RULE`.
+
+CRITICAL SPARSITY RULE (ORTHOGONAL FILTER):
+- OMIT any existing rule that constrains an orthogonal or unrelated decision facet!
+  Examples to OMIT (never output):
+  * "Bedtime is 22:00" vs "Wake-up time is 07:00"
+  * "Work starts at 09:30" vs "At most 2 meetings per day"
+  * "Prefers oat latte" vs "Allergic to shellfish"
+- ONLY include an entry in `comparisons` when `NEW_RULE` and that existing rule genuinely address the SAME choice/attribute dimension
+  (e.g., both specify work start time, both specify hotel choice, both specify report code policy).
+
+DECOMPOSED 3-PREDICATE OUTPUT (for each comparable `peer_id` ONLY):
+1. `same_decision_dimension`: true
+2. `scope_relation` (set relationship between existing rule's applicability scope and new rule's applicability scope):
+   - "EQUAL": identical applicability scope (both global or identical scenario)
+   - "OLD_SUBSUMES_NEW": existing rule is general/broader, new rule is a strict sub-scenario exception
+   - "NEW_SUBSUMES_OLD": new rule is general/broader, existing rule is a strict sub-scenario exception
+   - "DISJOINT": mutually exclusive applicability scopes (e.g., business trips vs family trips)
+   - "OVERLAP": partially overlapping scopes, neither contains the other
+   - "UNKNOWN": unclear/missing distinguishing scope evidence
+3. `value_relation`:
+   - "EQUIVALENT": same constraint/preference meaning (alternative confirmation/support)
+   - "COMPATIBLE": coexisting complementary details without contradiction
+   - "CONFLICTING": mutually incompatible choices/requirements on this dimension
+4. `explicit_override`: true ONLY if `NEW_RULE` explicitly revises/replaces the older rule under the same scope; else false.
+
+Output ONLY valid JSON:
+{
+  "comparisons": [
+    {
+      "peer_id": "C0001",
+      "same_decision_dimension": true,
+      "scope_relation": "EQUAL | OLD_SUBSUMES_NEW | NEW_SUBSUMES_OLD | DISJOINT | OVERLAP | UNKNOWN",
+      "value_relation": "EQUIVALENT | COMPATIBLE | CONFLICTING",
+      "explicit_override": false,
+      "reason": "one concise sentence"
+    }
+  ]
 }"""
 
 
